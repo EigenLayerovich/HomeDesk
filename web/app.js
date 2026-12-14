@@ -14,7 +14,7 @@ const ICONS = {
   direct: svg('<path d="M9 11V5a2 2 0 0 1 4 0v6M13 10a2 2 0 0 1 4 0v1M17 11a2 2 0 0 1 4 0v4a7 7 0 0 1-7 7h-1a7 7 0 0 1-6-3l-2.6-4.4a1.8 1.8 0 0 1 3-2L9 15"/>'),
   fit: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   clipboard: svg('<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 3h6v3H9z"/>'),
-  file: svg('<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>'),
+  file: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9.5 13.5 12 16l2.5-2.5"/>'),
   settings: svg('<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'),
 };
 const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 22 22"><path d="M3 1.5v16.2l4.3-4.1 3 6.9 2.7-1.2-3-6.8h6z" fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>';
@@ -188,6 +188,9 @@ class Session {
         break;
       case 'toast':
         toast(`${this.dev.name}: ${m.msg}`);
+        break;
+      case 'ls':
+        if (m.req === Files.req) Files.render(this, m);
         break;
       case 'clip':
         $('#clip-text').value = m.text;
@@ -784,11 +787,180 @@ function onAction(act) {
     case 'fit': if (s) s.resetZoom(); break;
     case 'clipboard': openSheet('sheet-clipboard'); break;
     case 'file':
-      if (s) { $('#file-target').textContent = s.dev.name; $('#file-status').textContent = ''; openSheet('sheet-file'); }
+      if (s) Files.open(s);
       break;
     case 'settings': renderSettings(); openSheet('sheet-settings'); break;
   }
 }
+
+// --------------------------------------------------------------------------- Files (browse + download)
+const CAN_SHARE_FILES = (() => {
+  try { return !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] })); }
+  catch (_) { return false; }
+})();
+const SHARE_LIMIT = 200 * 1024 * 1024; // files are held in memory before sharing
+function fmtSize(n) {
+  if (n == null) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n < 10 && i ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
+}
+const Files = {
+  req: 0,
+  tab: 'get',
+  listing: null,
+  pending: null,
+  session: null,
+  open(s) {
+    this.session = s;
+    $('#file-target').textContent = s.dev.name;
+    $('#file-status').textContent = '';
+    this.setTab(this.tab);
+    openSheet('sheet-file');
+    if (this.tab === 'get') this.load(s.fbPath || '');
+  },
+  setTab(t) {
+    this.tab = t;
+    $('#seg-files').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === t));
+    $('#files-get').hidden = t !== 'get';
+    $('#files-send').hidden = t !== 'send';
+  },
+  load(path) {
+    const s = this.session;
+    if (!s) return;
+    this.req++;
+    $('#fb-list').innerHTML = '<div class="fb-empty">Loading…</div>';
+    s.send({ t: 'ls', path, hidden: $('#fb-hidden').checked, req: this.req });
+    clearTimeout(this.timer);
+    const req = this.req;
+    this.timer = setTimeout(() => {
+      if (req === this.req && $('#fb-list').textContent === 'Loading…') {
+        $('#fb-list').innerHTML = '<div class="fb-empty">No answer from the computer. Is it online?</div>';
+      }
+    }, 8000);
+  },
+  url(path, zip) {
+    return `/api/devices/${encodeURIComponent(this.session.id)}/download?path=${encodeURIComponent(path)}${zip ? '&zip=1' : ''}`;
+  },
+  join(dir, name, sep) { return dir.endsWith(sep) ? dir + name : dir + sep + name; },
+  render(s, m) {
+    if (s !== this.session) return;
+    this.listing = m;
+    const places = $('#fb-places');
+    places.innerHTML = '';
+    for (const p of m.places || []) {
+      const b = document.createElement('button');
+      b.textContent = p.name;
+      b.addEventListener('click', () => this.load(p.path));
+      places.appendChild(b);
+    }
+    $('#fb-path').innerHTML = '<bdi></bdi>';  // isolate so right-aligned truncation keeps "/" in place
+    $('#fb-path bdi').textContent = m.path || '';
+    $('#fb-path').title = m.path || '';
+    $('#fb-up').disabled = !m.parent;
+    $('#fb-zip').disabled = !!m.error;
+    const list = $('#fb-list');
+    list.innerHTML = '';
+    list.scrollTop = 0;
+    if (m.error) { list.innerHTML = `<div class="fb-empty"></div>`; list.firstChild.textContent = `Can't open this folder: ${m.error}`; return; }
+    s.fbPath = m.path;
+    if (!m.entries.length) { list.innerHTML = '<div class="fb-empty">Empty folder</div>'; return; }
+    for (const e of m.entries) {
+      const row = document.createElement('div');
+      row.className = 'fb-row';
+      const full = this.join(m.path, e.name, m.sep || '/');
+      const date = new Date(e.mtime * 1000).toLocaleDateString();
+      row.innerHTML = `<span class="fb-ico">${e.dir ? '📁' : '📄'}</span><span class="fb-name"></span>
+        <span class="fb-meta">${e.dir ? date : `${fmtSize(e.size)} · ${date}`}</span>`;
+      $('.fb-name', row).textContent = e.name;
+      if (!e.dir && CAN_SHARE_FILES && e.size <= SHARE_LIMIT) {
+        const sh = document.createElement('button');
+        sh.className = 'fb-share';
+        sh.textContent = '⇪';
+        sh.title = 'Share / Save to Files';
+        sh.addEventListener('click', (ev) => { ev.stopPropagation(); this.prepareShare(full, e); });
+        row.appendChild(sh);
+      }
+      row.addEventListener('click', () => {
+        if (e.dir) this.load(full);
+        else this.download(this.url(full), e.name);
+      });
+      list.appendChild(row);
+    }
+    if (m.truncated) {
+      const more = document.createElement('div');
+      more.className = 'fb-empty';
+      more.textContent = 'Showing the first 3000 items.';
+      list.appendChild(more);
+    }
+  },
+  download(url, name) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast(`Downloading ${name}…`);
+  },
+  async prepareShare(path, entry) {
+    const bar = $('#fb-progress');
+    $('#fb-share').hidden = true;
+    bar.hidden = false;
+    bar.firstElementChild.style.width = '0';
+    try {
+      const r = await fetch(this.url(path), { credentials: 'same-origin' });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+      const total = +r.headers.get('Content-Length') || entry.size || 0;
+      const reader = r.body.getReader();
+      const chunks = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        got += value.length;
+        if (total) bar.firstElementChild.style.width = `${100 * got / total}%`;
+      }
+      this.pending = new File(chunks, entry.name, { type: r.headers.get('Content-Type') || 'application/octet-stream' });
+      $('#fb-share-name').textContent = `${entry.name} (${fmtSize(got)})`;
+      $('#fb-share').hidden = false;
+    } catch (err) {
+      toast(`Couldn't get ${entry.name}: ${err.message || err}`);
+    } finally {
+      bar.hidden = true;
+    }
+  },
+  async share() {
+    if (!this.pending) return;
+    try {
+      await navigator.share({ files: [this.pending] });
+      $('#fb-share').hidden = true;
+      this.pending = null;
+    } catch (err) {
+      if (err.name !== 'AbortError') toast(`Sharing failed: ${err.message || err}`);
+    }
+  },
+  setup() {
+    if (!CAN_SHARE_FILES) document.querySelectorAll('.share-hint').forEach(e => { e.hidden = true; });
+    $('#seg-files').addEventListener('click', (e) => {
+      const v = e.target.dataset.v;
+      if (!v) return;
+      this.setTab(v);
+      if (v === 'get' && this.session) this.load(this.session.fbPath || '');
+    });
+    $('#fb-up').addEventListener('click', () => { if (this.listing && this.listing.parent) this.load(this.listing.parent); });
+    $('#fb-zip').addEventListener('click', () => {
+      const m = this.listing;
+      if (!m || m.error) return;
+      const base = m.path.split(/[\\/]/).filter(Boolean).pop() || 'drive';
+      this.download(this.url(m.path, true), `${base.replace(':', '')}.zip`);
+    });
+    $('#fb-hidden').addEventListener('change', () => this.load(this.listing ? this.listing.path : ''));
+    $('#fb-share-btn').addEventListener('click', () => this.share());
+  },
+};
 
 // --------------------------------------------------------------------------- App / layout
 const App = {
@@ -955,6 +1127,7 @@ function fixViewport() {
 }
 async function boot() {
   setupChrome();
+  Files.setup();
   updateToolbar();
   fixViewport();
   if (window.visualViewport) {

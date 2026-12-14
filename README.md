@@ -34,7 +34,9 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 * **Desktop browsers**: real mouse, wheel and keyboard pass-through. An option swaps ⌘ and Ctrl when you drive Windows from a Mac keyboard.
 * **Multiple devices**: a dashboard with live thumbnails, *Control all*, tabs, and a 2–4 pane split view. Devices you aren't looking at are paused, so they use no data.
 * **Clipboard**: send text and paste it on the remote, type it out, or fetch the remote clipboard. This also lets you copy from the Mac and paste on the Lenovo.
-* **Send files** from your phone to a computer's `Downloads/HomeDesk` folder.
+* **Files in both directions**
+  * *Get from computer*: browse folders (shortcuts for Home, Desktop, Documents, Downloads and drives) and tap a file to download it to your phone. A whole folder can be downloaded as a `.zip` that is built on the fly. On iPhone, the **⇪** button opens the share sheet, so you can *Save to Files*, AirDrop it or open it in an app. Large files stream with flow control, so even multi-GB downloads don't fill up memory on the hub.
+  * *Send to computer*: pick files on your phone; they land in the computer's `Downloads/HomeDesk` folder.
 * **Multiple monitors**: choose which display to view.
 * **Efficient streaming**: only changed screen areas are sent (often a few KB per update instead of about 100 KB), with flow control so the picture never lags behind on slow mobile networks, and a sharp repaint once the screen goes still. Three quality presets: Data saver, Balanced and Sharp.
 * **Automatic reconnect** on both sides. If a laptop sleeps or changes networks, it reappears on its own.
@@ -135,6 +137,8 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Type | ⌨ button (or three-finger tap). Use the ⌘ button for the special-keys bar |
 | Ctrl+C, ⌘+click, … | Tap **Ctrl** / **⌘** in the keys bar, then the key or click |
 | Work on both computers | Open both (or **Control all**). Tap a tab to switch, or ◫ for split view. In split view, tap a pane to make it active |
+| Get a file from a computer | Files button → *Get from computer* → open the folder → tap the file. On iPhone, ⇪ → *Save to Files* |
+| Grab a whole folder | Open it in *Get from computer* → **⬇ Folder .zip** |
 | Copy from Mac to Windows | Clipboard sheet → *Get remote clipboard* on the Mac → switch to the Lenovo → *Paste on remote* |
 | Save mobile data | Settings → *Data saver* |
 | Control the Lenovo from the MacBook | Open the hub URL in a browser on the Mac. Mouse and keyboard pass straight through |
@@ -181,5 +185,5 @@ python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
 * **Windows lock screen, UAC prompts and Ctrl+Alt+Del** run on Windows' "secure desktop", which a normal program can't see or control. While the Lenovo is locked you'll see a black screen. For a home machine, set *Settings → Accounts → Sign-in options → "If you've been away…" → Never* and don't press Win+L. Logging in after a reboot needs to happen at the machine, or you can enable Windows auto-login (`netplwiz`).
 * **Sleeping computers can't be reached.** A MacBook with its lid closed (not on external power and display) is asleep.
 * **Screen streaming uses JPEG patches, not a video codec.** It's excellent for normal desktop work. Full-screen video plays back choppily, and there's no audio.
-* Files go **phone → computer** only. Getting a file *from* a computer isn't built in yet.
+* The **⇪ share button** loads the file into the phone's memory first, so it's offered for files up to 200 MB. Larger files use a normal download.
 * The hub relays all traffic, so it uses the Lenovo's upload bandwidth when you view the Mac. That's typically 50–500 KB/s while things change and close to zero when idle.

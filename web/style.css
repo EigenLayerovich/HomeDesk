@@ -140,3 +140,29 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .toast { position: fixed; left: 50%; top: calc(60px + var(--sat)); transform: translateX(-50%); z-index: 20;
   background: #2b3140; color: var(--text); padding: 10px 16px; border-radius: 12px; font-size: 14px;
   box-shadow: 0 6px 24px rgba(0,0,0,.4); max-width: 90vw; text-align: center; }
+
+/* file browser */
+.sheet.tall { height: 85vh; }
+.files-pane { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; }
+.places { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; flex: 0 0 auto; }
+.places::-webkit-scrollbar { display: none; }
+.places button { appearance: none; flex: 0 0 auto; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  border-radius: 999px; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.fb-bar { display: flex; gap: 6px; align-items: center; }
+.btn.small { padding: 6px 10px; font-size: 13px; }
+.fb-path { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl;
+  text-align: left; color: var(--muted); font-size: 13px; }
+.fb-list { flex: 1; min-height: 120px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+  -webkit-overflow-scrolling: touch; }
+.fb-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.fb-row:last-child { border-bottom: 0; }
+.fb-row:active { background: var(--panel-2); }
+.fb-ico { width: 22px; text-align: center; flex: 0 0 auto; }
+.fb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fb-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.fb-share { appearance: none; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); border-radius: 8px;
+  width: 34px; height: 30px; flex: 0 0 auto; cursor: pointer; font-size: 15px; }
+.fb-empty { padding: 20px; text-align: center; color: var(--muted); }
+.share-ready { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--panel-2);
+  border-radius: 10px; padding: 8px 10px; font-size: 14px; }
+.share-ready span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

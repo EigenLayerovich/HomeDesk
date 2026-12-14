@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import io
 import json
 import logging
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+import zipfile
 from pathlib import Path
 
 VERSION = "1.0.0"
@@ -54,7 +56,9 @@ import mss  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
-B_FRAME, B_THUMB, B_FILE = 1, 2, 3
+B_FRAME, B_THUMB, B_FILE, B_DOWN = 1, 2, 3, 4
+DOWN_CHUNK = 256 * 1024   # file download chunk size
+DOWN_WINDOW = 16          # chunks in flight before waiting for the hub (4 MiB)
 MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
 TILE = 32                 # change-detection granularity (pixels, after scaling)
 IDLE_FPS = 4              # capture rate when nothing is happening
@@ -383,6 +387,170 @@ def safe_filename(name: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# File browsing and downloads (computer -> phone)
+# --------------------------------------------------------------------------- #
+def quick_places() -> list[dict]:
+    home = Path.home()
+    out = [{"name": "Home", "path": str(home)}]
+    for sub in ("Desktop", "Documents", "Downloads", "Pictures"):
+        if (home / sub).is_dir():
+            out.append({"name": sub, "path": str(home / sub)})
+    if IS_WIN:
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            if os.path.exists(f"{letter}:\\"):
+                out.append({"name": f"{letter}:", "path": f"{letter}:\\"})
+    elif IS_MAC:
+        try:
+            out += [{"name": e.name, "path": e.path} for e in os.scandir("/Volumes") if e.is_dir()]
+        except OSError:
+            pass
+    else:
+        out.append({"name": "/", "path": "/"})
+    return out
+
+
+def list_dir(path: str, hidden: bool = False) -> dict:
+    p = (Path(path).expanduser() if path else Path.home()).resolve()
+    entries = []
+    with os.scandir(p) as it:
+        for e in it:
+            try:
+                st = e.stat()
+                is_dir = e.is_dir()
+            except OSError:
+                continue  # broken link, no permission...
+            win_hidden = getattr(st, "st_file_attributes", 0) & 2
+            if not hidden and (e.name.startswith(".") or win_hidden):
+                continue
+            entries.append({"name": e.name, "dir": is_dir, "size": None if is_dir else st.st_size,
+                            "mtime": int(st.st_mtime)})
+    entries.sort(key=lambda x: (not x["dir"], x["name"].lower()))
+    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None, "sep": os.sep,
+            "entries": entries[:3000], "truncated": len(entries) > 3000, "places": quick_places()}
+
+
+class _Stopped(Exception):
+    pass
+
+
+class _ChunkWriter:
+    """File-like object for ZipFile that hands out fixed-size chunks."""
+
+    def __init__(self, put):
+        self.put, self.buf = put, bytearray()
+
+    def write(self, b) -> int:
+        self.buf += b
+        while len(self.buf) >= DOWN_CHUNK:
+            self.put(bytes(self.buf[:DOWN_CHUNK]))
+            del self.buf[:DOWN_CHUNK]
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def close_out(self):
+        if self.buf:
+            self.put(bytes(self.buf))
+            self.buf.clear()
+
+
+class Download:
+    """Streams one file, or a folder as a .zip, to the hub with flow control."""
+
+    def __init__(self, agent: "Agent", tid: int, path: str, as_zip: bool):
+        self.agent, self.tid = agent, tid
+        self.credits = asyncio.Semaphore(DOWN_WINDOW)
+        self.stopped = threading.Event()
+        self.task = asyncio.create_task(self.run(path, as_zip))
+
+    def produce(self, p: Path, as_zip: bool, size, q: asyncio.Queue, loop):
+        """Thread: read the file / build the zip and queue chunks."""
+        def put(item):
+            fut = asyncio.run_coroutine_threadsafe(q.put(item), loop)
+            while True:
+                try:
+                    return fut.result(timeout=1)
+                except concurrent.futures.TimeoutError:
+                    if self.stopped.is_set():
+                        fut.cancel()
+                        raise _Stopped()
+        try:
+            if as_zip:
+                out = _ChunkWriter(put)
+                with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                    for root, dirs, files in os.walk(p):
+                        dirs.sort()
+                        for fn in sorted(files):
+                            full = os.path.join(root, fn)
+                            try:
+                                zf.write(full, os.path.relpath(full, p.parent))
+                            except OSError as e:
+                                log.info("zip: skipped %s (%s)", full, e)
+                            if self.stopped.is_set():
+                                raise _Stopped()
+                out.close_out()
+            else:
+                left = size
+                with open(p, "rb") as f:
+                    while left > 0:
+                        chunk = f.read(min(DOWN_CHUNK, left))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                        put(chunk)
+            put(None)
+        except _Stopped:
+            pass
+        except Exception as e:  # noqa: BLE001
+            try:
+                put(e)
+            except _Stopped:
+                pass
+
+    async def run(self, path: str, as_zip: bool):
+        loop = asyncio.get_running_loop()
+        send = self.agent.send_json
+        try:
+            p = Path(path).expanduser().resolve()
+            if as_zip:
+                if not p.is_dir():
+                    raise FileNotFoundError(f"Not a folder: {p}")
+                name, size = (p.name or p.anchor.strip(":\\/") or "drive") + ".zip", None
+            else:
+                if not p.is_file():
+                    raise FileNotFoundError(f"Not a file: {p}")
+                name, size = p.name, p.stat().st_size
+        except OSError as e:
+            send({"type": "dl_error", "tid": self.tid, "error": str(e)})
+            self.agent.downloads.pop(self.tid, None)
+            return
+        log.info("Sending %s to the phone", p)
+        send({"type": "dl_start", "tid": self.tid, "name": name, "size": size})
+        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        loop.run_in_executor(None, self.produce, p, as_zip, size, q, loop)
+        header = struct.pack(">BI", B_DOWN, self.tid)
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                await self.credits.acquire()
+                self.agent.send_bytes(header + item)
+            send({"type": "dl_end", "tid": self.tid})
+        except asyncio.CancelledError:
+            log.info("Download of %s cancelled", p)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Download of %s failed: %r", p, e)
+            send({"type": "dl_error", "tid": self.tid, "error": str(e)})
+        finally:
+            self.stopped.set()
+            self.agent.downloads.pop(self.tid, None)
+
+
+# --------------------------------------------------------------------------- #
 # Viewer session (one per connected phone/browser tab)
 # --------------------------------------------------------------------------- #
 # (max width, max height, JPEG quality, max fps)
@@ -535,10 +703,20 @@ class Viewer:
         elif t == "release":
             if inp:
                 inp.submit(inp.release_all)
+        elif t == "ls":
+            asyncio.create_task(self._ls(str(m.get("path") or ""), bool(m.get("hidden")), m.get("req")))
         elif t == "clip_get":
             asyncio.create_task(self._clip_get())
         elif t == "clip_set":
             asyncio.create_task(self._clip_set(str(m.get("text", ""))[:1_000_000], bool(m.get("paste"))))
+
+    async def _ls(self, path: str, hidden: bool, req):
+        try:
+            res = await asyncio.get_running_loop().run_in_executor(None, list_dir, path, hidden)
+            self.send({"t": "ls", "req": req, **res})
+        except OSError as e:
+            self.send({"t": "ls", "req": req, "path": path, "error": e.strerror or str(e),
+                       "places": quick_places()})
 
     async def _clip_get(self):
         try:
@@ -576,6 +754,7 @@ class Agent:
         self.ws: aiohttp.ClientWebSocketResponse | None = None
         self.queue: asyncio.Queue = asyncio.Queue()
         self.files: dict[int, tuple] = {}
+        self.downloads: dict[int, Download] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # outgoing ---------------------------------------------------------- #
@@ -665,6 +844,8 @@ class Agent:
                     for f in self.files.values():
                         f[0].close()
                     self.files.clear()
+                    for dl in list(self.downloads.values()):
+                        dl.task.cancel()
                 log.info("Disconnected from hub")
 
     # incoming ------------------------------------------------------------ #
@@ -692,6 +873,16 @@ class Agent:
             self.file_start(m)
         elif t == "file_end":
             self.file_end(m["tid"])
+        elif t == "dl_get":
+            self.downloads[m["tid"]] = Download(self, m["tid"], str(m.get("path", "")), bool(m.get("zip")))
+        elif t == "dl_ack":
+            dl = self.downloads.get(m.get("tid"))
+            if dl:
+                dl.credits.release()
+        elif t == "dl_cancel":
+            dl = self.downloads.get(m.get("tid"))
+            if dl:
+                dl.task.cancel()
 
     def on_binary(self, data: bytes):
         if len(data) >= 5 and data[0] == B_FILE:

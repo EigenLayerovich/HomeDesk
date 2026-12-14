@@ -60,7 +60,7 @@
       <button class="icon-btn" data-act="mode" title="Mouse mode" aria-label="Mouse mode"></button>
       <button class="icon-btn" data-act="fit" title="Fit to screen" aria-label="Fit to screen"></button>
       <button class="icon-btn" data-act="clipboard" title="Clipboard" aria-label="Clipboard"></button>
-      <button class="icon-btn" data-act="file" title="Send file" aria-label="Send file"></button>
+      <button class="icon-btn" data-act="file" title="Files" aria-label="Files"></button>
       <button class="icon-btn" data-act="settings" title="Settings" aria-label="Settings"></button>
     </nav>
     <textarea id="kbd" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
@@ -110,12 +110,34 @@
     <button class="btn" data-close>Done</button>
   </div>
 
-  <div id="sheet-file" class="sheet" hidden>
-    <h3>Send files</h3>
-    <p class="help">Files are saved to <code>Downloads/HomeDesk</code> on <b id="file-target"></b>.</p>
-    <input type="file" id="file-input" multiple>
-    <div id="file-progress" class="progress" hidden><div></div></div>
-    <p id="file-status" class="help"></p>
+  <div id="sheet-file" class="sheet tall" hidden>
+    <h3>Files · <span id="file-target"></span></h3>
+    <div class="seg" id="seg-files">
+      <button data-v="get">Get from computer</button><button data-v="send">Send to computer</button>
+    </div>
+    <div id="files-get" class="files-pane">
+      <div id="fb-places" class="places"></div>
+      <div class="fb-bar">
+        <button class="btn small" id="fb-up" title="Parent folder">↑</button>
+        <div id="fb-path" class="fb-path"></div>
+        <button class="btn small" id="fb-zip" title="Download this folder as a .zip">⬇ Folder .zip</button>
+      </div>
+      <div id="fb-list" class="fb-list"></div>
+      <div id="fb-progress" class="progress" hidden><div></div></div>
+      <div id="fb-share" class="share-ready" hidden>
+        <span id="fb-share-name"></span>
+        <button class="btn primary" id="fb-share-btn">Share / Save to Files</button>
+      </div>
+      <label class="check"><input type="checkbox" id="fb-hidden"> Show hidden files</label>
+      <p class="help">Tap a folder to open it, tap a file to download it.
+        <span class="share-hint">The <b>⇪</b> button opens the share sheet (Save to Files, AirDrop, apps).</span></p>
+    </div>
+    <div id="files-send" class="files-pane" hidden>
+      <p class="help">Files are saved to <code>Downloads/HomeDesk</code> on the computer.</p>
+      <input type="file" id="file-input" multiple>
+      <div id="file-progress" class="progress" hidden><div></div></div>
+      <p id="file-status" class="help"></p>
+    </div>
     <button class="btn" data-close>Done</button>
   </div>
 

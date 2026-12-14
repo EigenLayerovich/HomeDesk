@@ -22,13 +22,14 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import secrets
 import struct
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -45,6 +46,7 @@ MAX_UPLOAD = 4 * 1024 ** 3  # 4 GiB
 B_FRAME = 1   # agent -> hub -> viewer : screen update
 B_THUMB = 2   # agent -> hub           : dashboard thumbnail
 B_FILE = 3    # hub -> agent           : file upload chunk
+B_DOWN = 4    # agent -> hub           : file download chunk
 
 
 # --------------------------------------------------------------------------- #
@@ -192,6 +194,24 @@ class Peer:
             await self.ws.close()
 
 
+class Download:
+    """A computer -> browser file transfer in flight."""
+
+    def __init__(self):
+        self.started: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.chunks: asyncio.Queue = asyncio.Queue()  # bytes, None (= end) or Exception
+
+    def fail(self, error: str):
+        if not self.started.done():
+            self.started.set_result({"ok": False, "error": error})
+        self.chunks.put_nowait(ConnectionError(error))
+
+
+def content_disposition(name: str) -> str:
+    ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\;' else "_" for c in name) or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
 class Device:
     def __init__(self, dev_id: str):
         self.id = dev_id
@@ -203,6 +223,7 @@ class Device:
         self.thumb_req_at = 0.0
         self.thumb_event = asyncio.Event()
         self.uploads: dict[int, asyncio.Future] = {}
+        self.downloads: dict[int, "Download"] = {}
         self.connected_at = 0.0
         self.last_seen = 0.0
 
@@ -395,6 +416,58 @@ class Hub:
         finally:
             d.uploads.pop(tid, None)
 
+    async def download(self, req: web.Request):
+        """Stream a file (or a folder as .zip) from a computer to the browser."""
+        self.require(req)
+        d = self.devices.get(req.match_info["id"])
+        path = req.query.get("path", "")
+        if not d or not d.online:
+            return web.json_response({"ok": False, "error": "Device is offline."}, status=409)
+        if not path:
+            raise web.HTTPBadRequest(text="path required")
+        tid = self.new_id()
+        dl = Download()
+        d.downloads[tid] = dl
+        peer = d.peer
+        resp = None
+        try:
+            peer.send({"type": "dl_get", "tid": tid, "path": path, "zip": req.query.get("zip") == "1"})
+            start = await asyncio.wait_for(dl.started, 30)
+            if not start["ok"]:
+                return web.json_response(start, status=404)
+            name = str(start["name"])
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            resp = web.StreamResponse(headers={
+                "Content-Type": ctype,
+                "Content-Disposition": content_disposition(name),
+                "Cache-Control": "no-store",
+            })
+            if isinstance(start.get("size"), int):
+                resp.content_length = start["size"]
+            await resp.prepare(req)
+            log.info("Download started: %s from %s", name, d.id)
+            while True:
+                item = await asyncio.wait_for(dl.chunks.get(), 120)
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                await resp.write(item)
+                peer.send({"type": "dl_ack", "tid": tid})  # flow control credit
+            await resp.write_eof()
+            return resp
+        except (ConnectionError, asyncio.TimeoutError, asyncio.CancelledError) as e:
+            if not peer.ws.closed:
+                peer.send({"type": "dl_cancel", "tid": tid})
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            if resp is None:
+                return web.json_response({"ok": False, "error": f"Download failed: {e or 'timeout'}"}, status=502)
+            log.warning("Download %d aborted: %s", tid, e)
+            return resp  # headers already sent; the browser sees a truncated download
+        finally:
+            d.downloads.pop(tid, None)
+
     # -- agent socket ------------------------------------------------------ #
     async def ws_agent(self, req: web.Request):
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024 * 1024)
@@ -446,6 +519,8 @@ class Hub:
                 for fut in d.uploads.values():
                     if not fut.done():
                         fut.set_result({"ok": False, "error": "Device disconnected."})
+                for dl in d.downloads.values():
+                    dl.fail("Device disconnected.")
             await peer.close()
         return ws
 
@@ -463,6 +538,10 @@ class Hub:
             v = d.viewers.get(vid)
             if v:
                 v.send(data[:1] + data[5:])
+        elif kind == B_DOWN:
+            dl = d.downloads.get(vid)
+            if dl:
+                dl.chunks.put_nowait(bytes(data[5:]))
         elif kind == B_THUMB:
             d.thumb = bytes(data[5:])
             d.thumb_at = time.time()
@@ -482,6 +561,16 @@ class Hub:
             d.info.update({k: m[k] for k in ("monitors",) if k in m})
             for v in d.viewers.values():
                 v.send({"t": "monitors", "monitors": d.info.get("monitors", [])})
+        elif t in ("dl_start", "dl_end", "dl_error"):
+            dl = d.downloads.get(m.get("tid"))
+            if not dl:
+                return
+            if t == "dl_start" and not dl.started.done():
+                dl.started.set_result({"ok": True, "name": m.get("name") or "download", "size": m.get("size")})
+            elif t == "dl_end":
+                dl.chunks.put_nowait(None)
+            elif t == "dl_error":
+                dl.fail(m.get("error") or "Download failed.")
         elif t in ("file_done", "file_error"):
             fut = d.uploads.get(m.get("tid"))
             if fut and not fut.done():
@@ -553,6 +642,7 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_get("/api/devices", hub.list_devices)
     app.router.add_get("/api/devices/{id}/thumb", hub.thumb)
     app.router.add_post("/api/devices/{id}/upload", hub.upload)
+    app.router.add_get("/api/devices/{id}/download", hub.download)
     app.router.add_get("/ws/agent", hub.ws_agent)
     app.router.add_get("/ws/view/{id}", hub.ws_view)
 
