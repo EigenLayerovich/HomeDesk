@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HomeDesk">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<title>HomeDesk</title>
+</head>
+<body>
+<div id="app">
+
+  <!-- Login -->
+  <section id="login" class="screen" hidden>
+    <form id="login-form" class="card login-card">
+      <div class="brand"><img src="icons/icon-192.png" alt=""><span>HomeDesk</span></div>
+      <p class="muted">Remote control for your own computers.</p>
+      <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
+      <button class="btn primary" type="submit">Sign in</button>
+      <p id="login-error" class="error" hidden></p>
+    </form>
+  </section>
+
+  <!-- Device dashboard -->
+  <section id="dash" class="screen" hidden>
+    <header class="bar">
+      <div class="brand small"><img src="icons/icon-192.png" alt=""><span>HomeDesk</span></div>
+      <div class="spacer"></div>
+      <button id="btn-control-all" class="btn" hidden>Control all</button>
+      <button id="btn-back-session" class="btn" hidden>Sessions</button>
+      <button id="btn-logout" class="btn ghost" title="Sign out">Sign out</button>
+    </header>
+    <main id="device-list" class="device-grid"></main>
+    <p id="empty-hint" class="muted center" hidden>
+      No devices registered yet. On the hub run <code>python hub.py add-device "My Mac"</code>,
+      then start the agent on that computer with the token it prints.
+    </p>
+  </section>
+
+  <!-- Remote sessions -->
+  <section id="session" class="screen" hidden>
+    <header id="topbar" class="bar slim">
+      <button class="icon-btn" data-act="devices" title="Devices" aria-label="Devices"></button>
+      <div id="tabs" class="tabs"></div>
+      <button class="icon-btn" data-act="layout" title="Split view" aria-label="Split view"></button>
+      <button class="icon-btn" data-act="close" title="Disconnect" aria-label="Disconnect"></button>
+    </header>
+    <div id="panes" class="panes"></div>
+    <div id="keybar" class="keybar" hidden></div>
+    <nav id="toolbar" class="toolbar">
+      <button class="icon-btn" data-act="keyboard" title="Keyboard" aria-label="Keyboard"></button>
+      <button class="icon-btn" data-act="keys" title="Special keys" aria-label="Special keys"></button>
+      <button class="icon-btn" data-act="mode" title="Mouse mode" aria-label="Mouse mode"></button>
+      <button class="icon-btn" data-act="fit" title="Fit to screen" aria-label="Fit to screen"></button>
+      <button class="icon-btn" data-act="clipboard" title="Clipboard" aria-label="Clipboard"></button>
+      <button class="icon-btn" data-act="file" title="Send file" aria-label="Send file"></button>
+      <button class="icon-btn" data-act="settings" title="Settings" aria-label="Settings"></button>
+    </nav>
+    <textarea id="kbd" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+              aria-label="Remote keyboard input"></textarea>
+  </section>
+
+  <!-- Bottom sheets -->
+  <div id="sheet-backdrop" class="backdrop" hidden></div>
+
+  <div id="sheet-settings" class="sheet" hidden>
+    <h3>Session settings</h3>
+    <label class="row-label">Picture quality</label>
+    <div class="seg" id="seg-quality">
+      <button data-v="low">Data saver</button><button data-v="balanced">Balanced</button><button data-v="high">Sharp</button>
+    </div>
+    <label class="row-label">Display</label>
+    <div class="seg" id="seg-monitor"></div>
+    <label class="row-label">Touch input</label>
+    <div class="seg" id="seg-mode">
+      <button data-v="trackpad">Trackpad</button><button data-v="direct">Direct touch</button>
+    </div>
+    <label class="row-label">Pointer speed <span id="speed-val"></span></label>
+    <input type="range" id="speed" min="0.5" max="3" step="0.1">
+    <label class="check"><input type="checkbox" id="swap-cmd"> Swap ⌘ Cmd and Ctrl (Mac keyboard → Windows)</label>
+    <div class="help">
+      <b>Trackpad mode:</b> drag to move the pointer · tap = click · double-tap &amp; hold = drag ·
+      two-finger tap or long press = right-click · two-finger drag = scroll · pinch = zoom ·
+      three-finger tap = keyboard.<br>
+      <b>Direct touch:</b> tap where you want to click · drag = drag · long press = right-click.
+    </div>
+    <button class="btn" data-close>Done</button>
+  </div>
+
+  <div id="sheet-clipboard" class="sheet" hidden>
+    <h3>Clipboard &amp; text</h3>
+    <textarea id="clip-text" rows="5" placeholder="Text to send, or fetch the remote clipboard"></textarea>
+    <div class="btn-row">
+      <button class="btn primary" id="clip-paste">Paste on remote</button>
+      <button class="btn" id="clip-type">Type it</button>
+      <button class="btn" id="clip-set">Set clipboard</button>
+    </div>
+    <div class="btn-row">
+      <button class="btn" id="clip-get">Get remote clipboard</button>
+      <button class="btn" id="clip-copy">Copy to this device</button>
+    </div>
+    <p class="help">Tip: with two computers open, fetch the clipboard from one, switch to the other and paste.</p>
+    <button class="btn" data-close>Done</button>
+  </div>
+
+  <div id="sheet-file" class="sheet" hidden>
+    <h3>Send files</h3>
+    <p class="help">Files are saved to <code>Downloads/HomeDesk</code> on <b id="file-target"></b>.</p>
+    <input type="file" id="file-input" multiple>
+    <div id="file-progress" class="progress" hidden><div></div></div>
+    <p id="file-status" class="help"></p>
+    <button class="btn" data-close>Done</button>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

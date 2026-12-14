@@ -1,0 +1,1004 @@
+'use strict';
+/* HomeDesk web client: works on iPhone/iPad (Safari), Android (Chrome) and desktop browsers. */
+
+const $ = (s, el = document) => el.querySelector(s);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const svg = (body) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const ICONS = {
+  devices: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+  layout: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>'),
+  close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  keyboard: svg('<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>'),
+  keys: svg('<path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z"/>'),
+  trackpad: svg('<rect x="4" y="3" width="16" height="18" rx="3"/><path d="M4 15h16M12 15v6"/>'),
+  direct: svg('<path d="M9 11V5a2 2 0 0 1 4 0v6M13 10a2 2 0 0 1 4 0v1M17 11a2 2 0 0 1 4 0v4a7 7 0 0 1-7 7h-1a7 7 0 0 1-6-3l-2.6-4.4a1.8 1.8 0 0 1 3-2L9 15"/>'),
+  fit: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+  clipboard: svg('<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 3h6v3H9z"/>'),
+  file: svg('<path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>'),
+  settings: svg('<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'),
+};
+const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 22 22"><path d="M3 1.5v16.2l4.3-4.1 3 6.9 2.7-1.2-3-6.8h6z" fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+
+const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
+const LOCAL_MAC = /Mac|iPhone|iPad/.test(navigator.platform) || /Mac OS/.test(navigator.userAgent);
+
+const prefs = Object.assign({ mode: 'trackpad', speed: 1.0, swap: false, quality: 'balanced' },
+  JSON.parse(localStorage.getItem('hd_prefs') || '{}'));
+const savePrefs = () => localStorage.setItem('hd_prefs', JSON.stringify(prefs));
+
+// --------------------------------------------------------------------------- UI helpers
+let toastTimer;
+function toast(msg, ms = 2200) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+function showScreen(id) {
+  for (const s of ['login', 'dash', 'session']) $('#' + s).hidden = s !== id;
+}
+let openSheetId = null;
+function openSheet(id) {
+  closeSheet();
+  openSheetId = id;
+  $('#sheet-backdrop').hidden = false;
+  $('#' + id).hidden = false;
+}
+function closeSheet() {
+  if (!openSheetId) return;
+  $('#' + openSheetId).hidden = true;
+  $('#sheet-backdrop').hidden = true;
+  openSheetId = null;
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts));
+  if (r.status === 401 && !path.endsWith('/login')) { showLogin(); throw new Error('unauthorized'); }
+  return r;
+}
+function platformOf(osLabel) {
+  const s = (osLabel || '').toLowerCase();
+  return s.includes('mac') || s.includes('darwin') ? 'mac' : s.includes('win') ? 'win' : 'linux';
+}
+
+// --------------------------------------------------------------------------- Sticky modifiers
+const Mods = {
+  state: { ctrl: 0, alt: 0, shift: 0, cmd: 0 }, // 0 off, 1 once, 2 locked
+  lastTap: {},
+  active() { return Object.keys(this.state).filter(k => this.state[k]); },
+  tap(k) {
+    const now = Date.now();
+    if (this.state[k] === 1 && now - (this.lastTap[k] || 0) < 400) this.state[k] = 2;
+    else this.state[k] = this.state[k] ? 0 : 1;
+    this.lastTap[k] = now;
+    renderKeybar();
+  },
+  consume() {
+    let changed = false;
+    for (const k in this.state) if (this.state[k] === 1) { this.state[k] = 0; changed = true; }
+    if (changed) renderKeybar();
+  },
+};
+
+// --------------------------------------------------------------------------- Session
+class Session {
+  constructor(dev) {
+    this.dev = dev;
+    this.id = dev.id;
+    this.platform = platformOf(dev.os);
+    this.monitors = dev.monitors || [];
+    this.mon = null;
+    this.W = 0; this.H = 0;
+    this.zoom = 1; this.fit = 1; this.scale = 1; this.tx = 0; this.ty = 0;
+    this.remote = { x: 0.5, y: 0.5 };
+    this.local = { x: 0.5, y: 0.5 };
+    this.localAt = 0;
+    this.status = 'connecting';
+    this.closed = false;
+    this.paused = false;
+    this.failures = 0;
+    this.gotFrame = false;
+    this.chain = Promise.resolve();
+    this.held = new Set();
+
+    const pane = document.createElement('div');
+    pane.className = 'pane';
+    pane.tabIndex = 0;
+    pane.innerHTML = `<div class="stage"><canvas></canvas></div>${CURSOR_SVG}
+      <div class="pane-label"></div><div class="overlay"><div class="spinner"></div><div class="msg">Connecting…</div></div>`;
+    this.pane = pane;
+    this.stage = $('.stage', pane);
+    this.canvas = $('canvas', pane);
+    this.ctx = this.canvas.getContext('2d', { alpha: false });
+    this.cursorEl = $('.cursor', pane);
+    this.overlay = $('.overlay', pane);
+    $('.pane-label', pane).textContent = dev.name;
+    new ResizeObserver(() => this.layout()).observe(pane);
+    attachPointerInput(this);
+    this.connect();
+  }
+
+  setOverlay(msg, spin = true) {
+    if (msg === null) { this.overlay.hidden = true; return; }
+    this.overlay.hidden = false;
+    $('.msg', this.overlay).textContent = msg;
+    $('.spinner', this.overlay).hidden = !spin;
+  }
+
+  connect() {
+    if (this.closed) return;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/view/${encodeURIComponent(this.id)}`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    this.gotFrame = false;
+    ws.onopen = () => {
+      this.failures = 0;
+      this.send({ t: 'cfg', preset: prefs.quality });
+      if (this.mon) this.send({ t: 'mon', i: this.mon });
+      if (this.paused) this.send({ t: 'pause' });
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data === 'string') this.onMessage(JSON.parse(e.data));
+      else if (new Uint8Array(e.data, 0, 1)[0] === 1) this.onFrame(e.data);
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws || this.closed) return;
+      this.failures++;
+      if (this.status !== 'offline') this.status = 'reconnecting';
+      this.setOverlay(this.status === 'offline' ? `${this.dev.name} is offline. Waiting for it to come back…`
+        : 'Connection lost. Reconnecting…');
+      App.renderTabs();
+      if (this.failures === 3) api('/api/me').then(r => r.json()).then(j => { if (!j.authed) showLogin(); }).catch(() => {});
+      setTimeout(() => this.connect(), Math.min(1000 * 2 ** Math.min(this.failures - 1, 3), 8000));
+    };
+  }
+
+  send(obj) {
+    if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
+  }
+
+  onMessage(m) {
+    switch (m.t) {
+      case 'hello':
+        Object.assign(this.dev, m.device);
+        this.platform = platformOf(m.device.os);
+        this.monitors = m.device.monitors || [];
+        this.status = 'online';
+        this.setOverlay(this.gotFrame ? null : 'Waiting for picture…');
+        App.renderTabs();
+        if (App.activeSession() === this) renderKeybar();
+        break;
+      case 'state':
+        if (m.mon) this.mon = m.mon;
+        if (m.platform) this.platform = m.platform === 'darwin' ? 'mac' : m.platform.startsWith('win') ? 'win' : 'linux';
+        if (openSheetId === 'sheet-settings' && App.activeSession() === this) renderSettings();
+        break;
+      case 'monitors':
+        this.monitors = m.monitors || [];
+        if (openSheetId === 'sheet-settings' && App.activeSession() === this) renderSettings();
+        break;
+      case 'cursor':
+        this.remote = { x: m.x, y: m.y };
+        if (Date.now() - this.localAt > 700) this.local = { x: clamp(m.x, 0, 1), y: clamp(m.y, 0, 1) };
+        this.drawCursor();
+        break;
+      case 'offline':
+        this.status = 'offline';
+        break;
+      case 'toast':
+        toast(`${this.dev.name}: ${m.msg}`);
+        break;
+      case 'clip':
+        $('#clip-text').value = m.text;
+        toast(m.text ? `Got clipboard from ${this.dev.name}` : 'Remote clipboard is empty');
+        break;
+    }
+  }
+
+  onFrame(buf) {
+    const ws = this.ws;
+    this.chain = this.chain.then(() => this.drawFrame(buf, ws)).catch((e) => console.warn('frame', e));
+  }
+
+  async drawFrame(buf, ws) {
+    const dv = new DataView(buf);
+    const W = dv.getUint16(1), H = dv.getUint16(3), n = dv.getUint16(5);
+    let off = 7;
+    const rects = [];
+    for (let i = 0; i < n; i++) {
+      const x = dv.getUint16(off), y = dv.getUint16(off + 2), len = dv.getUint32(off + 8);
+      off += 12;
+      rects.push({ x, y, blob: new Blob([new Uint8Array(buf, off, len)], { type: 'image/jpeg' }) });
+      off += len;
+    }
+    const images = await Promise.all(rects.map(r => decodeImage(r.blob)));
+    if (W !== this.W || H !== this.H) {
+      this.canvas.width = W; this.canvas.height = H;
+      this.W = W; this.H = H;
+      this.layout();
+    }
+    images.forEach((img, i) => {
+      this.ctx.drawImage(img, rects[i].x, rects[i].y);
+      if (img.close) img.close();
+    });
+    if (ws === this.ws) this.send({ t: 'ack' });
+    if (!this.gotFrame) {
+      this.gotFrame = true;
+      this.status = 'online';
+      this.setOverlay(null);
+      App.renderTabs();
+    }
+  }
+
+  // ---- view transform ----
+  layout() {
+    const pw = this.pane.clientWidth, ph = this.pane.clientHeight;
+    if (!this.W || !pw || !ph) return;
+    this.fit = Math.min(pw / this.W, ph / this.H);
+    this.scale = this.fit * this.zoom;
+    this.clampPan();
+    this.apply();
+  }
+  clampPan() {
+    const pw = this.pane.clientWidth, ph = this.pane.clientHeight;
+    const sw = this.W * this.scale, sh = this.H * this.scale;
+    this.tx = sw <= pw ? (pw - sw) / 2 : clamp(this.tx, pw - sw, 0);
+    this.ty = sh <= ph ? (ph - sh) / 2 : clamp(this.ty, ph - sh, 0);
+  }
+  apply() {
+    this.stage.style.width = this.W + 'px';
+    this.stage.style.height = this.H + 'px';
+    this.stage.style.transform = `translate(${this.tx}px,${this.ty}px) scale(${this.scale})`;
+    this.drawCursor();
+  }
+  zoomAt(z, cx, cy) {
+    z = clamp(z, 1, 6);
+    const rx = (cx - this.tx) / this.scale, ry = (cy - this.ty) / this.scale;
+    this.zoom = z;
+    this.scale = this.fit * z;
+    this.tx = cx - rx * this.scale;
+    this.ty = cy - ry * this.scale;
+    this.clampPan();
+    this.apply();
+  }
+  resetZoom() { this.zoom = 1; this.layout(); }
+  cursorPos() {
+    const useLocal = prefs.mode === 'trackpad' && IS_TOUCH;
+    const c = useLocal ? this.local : this.remote;
+    return { x: this.tx + c.x * this.W * this.scale, y: this.ty + c.y * this.H * this.scale };
+  }
+  drawCursor() {
+    const p = this.cursorPos();
+    const visible = this.W && this.remote.x >= 0 && this.remote.x <= 1 && this.remote.y >= 0 && this.remote.y <= 1;
+    this.cursorEl.style.display = visible || prefs.mode === 'trackpad' ? '' : 'none';
+    this.cursorEl.style.transform = `translate(${p.x}px,${p.y}px)`;
+  }
+  followCursor() {
+    if (this.zoom <= 1) return;
+    const p = this.cursorPos(), m = 50;
+    const pw = this.pane.clientWidth, ph = this.pane.clientHeight;
+    if (p.x < m) this.tx += m - p.x; else if (p.x > pw - m) this.tx -= p.x - (pw - m);
+    if (p.y < m) this.ty += m - p.y; else if (p.y > ph - m) this.ty -= p.y - (ph - m);
+    this.clampPan();
+    this.apply();
+  }
+  toRemote(clientX, clientY) {
+    const r = this.pane.getBoundingClientRect();
+    return {
+      x: clamp((clientX - r.left - this.tx) / (this.W * this.scale), 0, 1),
+      y: clamp((clientY - r.top - this.ty) / (this.H * this.scale), 0, 1),
+    };
+  }
+
+  // ---- input helpers ----
+  queueMove(x, y) {
+    this.pendingMove = { x: +x.toFixed(5), y: +y.toFixed(5) };
+    if (!this.moveRaf) this.moveRaf = requestAnimationFrame(() => { this.moveRaf = 0; this.flushMove(); });
+  }
+  flushMove() {
+    if (this.pendingMove) { this.send({ t: 'move', ...this.pendingMove }); this.pendingMove = null; }
+  }
+  // Run a mouse action with sticky modifiers (e.g. Cmd+click) held down.
+  withMods(fn) {
+    const mods = Mods.active();
+    mods.forEach(k => this.send({ t: 'key', k, a: 'down' }));
+    fn();
+    mods.reverse().forEach(k => this.send({ t: 'key', k, a: 'up' }));
+    if (mods.length) Mods.consume();
+  }
+  click(b = 'left', pos = null) {
+    this.flushMove();
+    this.withMods(() => this.send(Object.assign({ t: 'click', b }, pos || {})));
+  }
+  pressKey(k) {
+    const mods = Mods.active();
+    if (mods.length) { this.send({ t: 'combo', keys: [...mods, k] }); Mods.consume(); }
+    else this.send({ t: 'key', k, a: 'press' });
+  }
+  typeText(text) {
+    const mods = Mods.active();
+    if (mods.length && text.length === 1 && text !== '\n') {
+      this.send({ t: 'combo', keys: [...mods, text.toLowerCase()] });
+      Mods.consume();
+    } else if (text) {
+      this.send({ t: 'type', text });
+    }
+  }
+
+  pause() { if (!this.paused) { this.paused = true; this.send({ t: 'pause' }); } }
+  resume() { if (this.paused) { this.paused = false; this.send({ t: 'resume' }); } }
+  close() {
+    this.closed = true;
+    this.send({ t: 'release' });
+    if (this.ws) this.ws.close();
+    this.pane.remove();
+  }
+}
+
+function decodeImage(blob) {
+  if (window.createImageBitmap) return createImageBitmap(blob);
+  return new Promise((res, rej) => {
+    const img = new Image();
+    const url = URL.createObjectURL(blob);
+    img.onload = () => { URL.revokeObjectURL(url); res(img); };
+    img.onerror = rej;
+    img.src = url;
+  });
+}
+
+// --------------------------------------------------------------------------- Pointer input
+function attachPointerInput(s) {
+  const pane = s.pane;
+  let g = null;          // current touch gesture
+  let lastTapEnd = 0, lastTapPos = null;
+
+  const local = (t) => { const r = pane.getBoundingClientRect(); return { x: t.clientX - r.left, y: t.clientY - r.top }; };
+  const center = (ts) => ({ x: (ts[0].clientX + ts[1].clientX) / 2, y: (ts[0].clientY + ts[1].clientY) / 2 });
+  const dist = (ts) => Math.hypot(ts[0].clientX - ts[1].clientX, ts[0].clientY - ts[1].clientY);
+  const isActive = () => App.activeSession() === s;
+
+  pane.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    if (!isActive()) { App.setActive(s.id); g = { ignore: true }; return; }
+    const ts = e.touches;
+    if (!g || g.ignore && ts.length === e.changedTouches.length) {
+      const t = ts[0];
+      const now = Date.now();
+      const p = { x: t.clientX, y: t.clientY };
+      g = { start: now, n: 1, maxN: ts.length, moved: false, p0: p, last: p, dragging: false,
+            armed: lastTapPos && now - lastTapEnd < 300 && Math.hypot(p.x - lastTapPos.x, p.y - lastTapPos.y) < 40 };
+      g.longTimer = setTimeout(() => {
+        if (g && g.n === 1 && !g.moved && !g.dragging) {
+          g.consumed = true;
+          if (navigator.vibrate) navigator.vibrate(12);
+          if (prefs.mode === 'direct') s.click('right', s.toRemote(p.x, p.y));
+          else s.click('right');
+        }
+      }, 550);
+    }
+    g.maxN = Math.max(g.maxN, ts.length);
+    g.n = ts.length;
+    if (ts.length === 2) {
+      clearTimeout(g.longTimer);
+      if (g.dragging) { s.flushMove(); s.send({ t: 'up', b: 'left' }); g.dragging = false; }
+      g.two = { d0: dist(ts), c0: center(ts), clast: center(ts), z0: s.zoom, mode: null };
+    }
+  }, { passive: false });
+
+  pane.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (!g || g.ignore) return;
+    const ts = e.touches;
+    if (ts.length === 1 && g.maxN === 1) {
+      const t = ts[0];
+      const p = { x: t.clientX, y: t.clientY };
+      const dx = p.x - g.last.x, dy = p.y - g.last.y;
+      if (!g.moved && Math.hypot(p.x - g.p0.x, p.y - g.p0.y) < 8) return;
+      if (!g.moved) {
+        g.moved = true;
+        clearTimeout(g.longTimer);
+        if (g.consumed) return;
+        if (prefs.mode === 'direct') {
+          const r = s.toRemote(g.p0.x, g.p0.y);
+          s.send({ t: 'move', ...r });
+          s.send({ t: 'down', b: 'left' });
+          g.dragging = true;
+        } else if (g.armed) {
+          s.flushMove();
+          s.send({ t: 'down', b: 'left' });
+          g.dragging = true;
+        }
+      }
+      g.last = p;
+      if (g.consumed) return;
+      if (prefs.mode === 'direct') {
+        const r = s.toRemote(p.x, p.y);
+        s.queueMove(r.x, r.y);
+      } else {
+        const d = Math.hypot(dx, dy);
+        const k = prefs.speed * (1 + Math.min(d / 10, 1.8)) / s.scale;
+        s.local.x = clamp(s.local.x + dx * k / s.W, 0, 1);
+        s.local.y = clamp(s.local.y + dy * k / s.H, 0, 1);
+        s.localAt = Date.now();
+        s.queueMove(s.local.x, s.local.y);
+        s.drawCursor();
+        s.followCursor();
+      }
+    } else if (ts.length === 2 && g.two) {
+      const c = center(ts), d = dist(ts), tw = g.two;
+      if (!tw.mode) {
+        if (Math.abs(d - tw.d0) > 35) tw.mode = 'zoom';
+        else if (Math.hypot(c.x - tw.c0.x, c.y - tw.c0.y) > 10) tw.mode = 'scroll';
+      }
+      if (tw.mode === 'zoom') {
+        const r = pane.getBoundingClientRect();
+        // keep the point under the fingers fixed while zooming / panning
+        const z = clamp(tw.z0 * d / tw.d0, 1, 6);
+        const lc = { x: c.x - r.left, y: c.y - r.top };
+        const pc = { x: tw.clast.x - r.left, y: tw.clast.y - r.top };
+        s.tx += lc.x - pc.x; s.ty += lc.y - pc.y;
+        s.zoomAt(z, lc.x, lc.y);
+      } else if (tw.mode === 'scroll') {
+        const dx = c.x - tw.clast.x, dy = c.y - tw.clast.y;
+        if (dx || dy) s.send({ t: 'scroll', dx: -dx * 2, dy: -dy * 2 });
+      }
+      tw.clast = c;
+    }
+  }, { passive: false });
+
+  const end = (e) => {
+    e.preventDefault();
+    if (!g) return;
+    if (e.touches.length > 0) { g.n = e.touches.length; return; }
+    const gg = g; g = null;
+    clearTimeout(gg.longTimer);
+    if (gg.ignore) return;
+    const dur = Date.now() - gg.start;
+    if (gg.dragging) { s.flushMove(); s.send({ t: 'up', b: 'left' }); return; }
+    if (gg.consumed) return;
+    if (gg.maxN === 1 && !gg.moved && dur < 350) {
+      if (prefs.mode === 'direct') {
+        const r = s.toRemote(gg.p0.x, gg.p0.y);
+        s.remote = r;
+        s.click('left', r);
+      } else {
+        s.click('left');
+      }
+      lastTapEnd = Date.now();
+      lastTapPos = gg.p0;
+    } else if (gg.maxN === 2 && gg.two && !gg.two.mode && dur < 400) {
+      s.click('right');
+    } else if (gg.maxN === 3 && dur < 450) {
+      toggleKeyboard();
+    }
+  };
+  pane.addEventListener('touchend', end, { passive: false });
+  pane.addEventListener('touchcancel', end, { passive: false });
+
+  // ---- Mouse (desktop browsers) ----
+  const btn = (b) => ['left', 'middle', 'right'][b] || 'left';
+  if (matchMedia('(hover: hover)').matches) {  // real mouse: the local pointer replaces the overlay
+    pane.addEventListener('mouseenter', () => pane.classList.add('mouse-hover'));
+    pane.addEventListener('mouseleave', () => pane.classList.remove('mouse-hover'));
+  }
+  pane.addEventListener('mousemove', (e) => {
+    if (!isActive() || IS_TOUCH && e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
+    const r = s.toRemote(e.clientX, e.clientY);
+    s.remote = r;
+    s.queueMove(r.x, r.y);
+  });
+  pane.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    pane.focus();
+    if (!isActive()) { App.setActive(s.id); return; }
+    const r = s.toRemote(e.clientX, e.clientY);
+    s.flushMove();
+    s.send({ t: 'down', b: btn(e.button), ...r });
+    s.held.add(btn(e.button));
+  });
+  window.addEventListener('mouseup', (e) => {
+    const b = btn(e.button);
+    if (s.held.has(b)) { s.held.delete(b); s.flushMove(); s.send({ t: 'up', b }); }
+  });
+  pane.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (!isActive()) return;
+    if (e.ctrlKey && !e.deltaMode && Math.abs(e.deltaY) < 50) {  // trackpad pinch on desktop → zoom view
+      const r = pane.getBoundingClientRect();
+      s.zoomAt(s.zoom * Math.exp(-e.deltaY / 100), e.clientX - r.left, e.clientY - r.top);
+      return;
+    }
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
+    s.send({ t: 'scroll', dx: e.deltaX * k, dy: e.deltaY * k });
+  }, { passive: false });
+  pane.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+// --------------------------------------------------------------------------- Keyboard
+const MOD_KEYS = { Shift: 'shift', Control: 'ctrl', Alt: 'alt', Meta: 'cmd' };
+function swapKey(k) {
+  if (!prefs.swap) return k;
+  return k === 'ctrl' ? 'cmd' : k === 'cmd' ? 'ctrl' : k;
+}
+function baseChar(e) {
+  if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toLowerCase();
+  if (/^Digit\d$/.test(e.code)) return e.code.slice(5);
+  return e.key.length === 1 ? e.key.toLowerCase() : e.key;
+}
+function physicalKeyAllowed(e) {
+  if ($('#session').hidden || openSheetId) return false;
+  const t = e.target;
+  if (t && t.id !== 'kbd' && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return false;
+  return true;
+}
+document.addEventListener('keydown', (e) => {
+  if (e.target && e.target.id === 'kbd') return; // handled by the soft-keyboard bridge
+  if (!physicalKeyAllowed(e)) return;
+  const s = App.activeSession();
+  if (!s) return;
+  e.preventDefault();
+  if (MOD_KEYS[e.key]) {
+    s.send({ t: 'key', k: swapKey(MOD_KEYS[e.key]), a: 'down' });
+    return;
+  }
+  const ctrl = prefs.swap ? e.metaKey : e.ctrlKey, meta = prefs.swap ? e.ctrlKey : e.metaKey;
+  if (e.key.length === 1 && !(ctrl || meta || e.altKey)) {
+    s.typeText(e.key);
+  } else if (e.key.length === 1) {
+    s.send({ t: 'key', k: baseChar(e), a: 'press' });
+  } else if (e.key !== 'Unidentified' && e.key !== 'Dead') {
+    s.send({ t: 'key', k: e.key, a: 'down' });
+  }
+});
+document.addEventListener('keyup', (e) => {
+  if (e.target && e.target.id === 'kbd') return;
+  if (!physicalKeyAllowed(e)) return;
+  const s = App.activeSession();
+  if (!s) return;
+  e.preventDefault();
+  if (MOD_KEYS[e.key]) s.send({ t: 'key', k: swapKey(MOD_KEYS[e.key]), a: 'up' });
+  else if (e.key.length > 1 && e.key !== 'Unidentified' && e.key !== 'Dead') s.send({ t: 'key', k: e.key, a: 'up' });
+});
+window.addEventListener('blur', () => { for (const s of App.sessions.values()) s.send({ t: 'release' }); });
+
+// Soft keyboard bridge (phones): an invisible textarea; we diff its contents so that
+// autocorrect, predictive text and Android IME composition all come out right.
+const kbd = $('#kbd');
+const SENTINEL = ' '.repeat(8);
+let kbdPrev = SENTINEL, composing = false;
+function resetKbd() {
+  kbd.value = SENTINEL;
+  kbdPrev = SENTINEL;
+  try { kbd.setSelectionRange(SENTINEL.length, SENTINEL.length); } catch (_) { /* ignore */ }
+}
+function toggleKeyboard() {
+  if (document.activeElement === kbd) { kbd.blur(); return; }
+  resetKbd();
+  kbd.focus();
+  $('#keybar').hidden = false;
+  renderKeybar();
+  updateToolbar();
+}
+kbd.addEventListener('compositionstart', () => { composing = true; });
+kbd.addEventListener('compositionend', () => { composing = false; });
+kbd.addEventListener('input', () => {
+  const s = App.activeSession();
+  const v = kbd.value, p = kbdPrev;
+  let i = 0;
+  while (i < v.length && i < p.length && v[i] === p[i]) i++;
+  const del = p.length - i, ins = v.slice(i);
+  kbdPrev = v;
+  if (s) {
+    for (let k = 0; k < del; k++) s.send({ t: 'key', k: 'Backspace', a: 'press' });
+    if (ins) s.typeText(ins);
+  }
+  if (!composing && (v.length < 4 || v.length > 200 || v.endsWith('\n'))) resetKbd();
+});
+kbd.addEventListener('keydown', (e) => {
+  const s = App.activeSession();
+  if (!s || e.isComposing || e.keyCode === 229) return;
+  const named = e.key.length > 1 && !['Unidentified', 'Process', 'Backspace', 'Enter', 'Shift', 'Dead'].includes(e.key);
+  if (named || (e.key.length === 1 && (e.ctrlKey || e.metaKey || e.altKey))) {
+    e.preventDefault();
+    if (e.key.length === 1) {
+      const mods = [];
+      if (e.ctrlKey) mods.push(swapKey('ctrl'));
+      if (e.metaKey) mods.push(swapKey('cmd'));
+      if (e.altKey) mods.push('alt');
+      if (e.shiftKey) mods.push('shift');
+      s.send({ t: 'combo', keys: [...mods, baseChar(e)] });
+    } else if (!MOD_KEYS[e.key]) {
+      s.pressKey(e.key);
+    }
+  }
+});
+kbd.addEventListener('blur', () => { setTimeout(updateToolbar, 50); });
+
+// --------------------------------------------------------------------------- Special-keys bar
+function keybarSpec(platform) {
+  const mac = platform === 'mac';
+  const k = (label, key) => ({ label, key });
+  const m = (label, mod) => ({ label, mod });
+  const c = (label, keys) => ({ label, keys });
+  return [
+    k('Esc', 'Escape'), k('Tab', 'Tab'),
+    m('Ctrl', 'ctrl'), m(mac ? '⌥' : 'Alt', 'alt'), m('⇧', 'shift'), m(mac ? '⌘' : '⊞', 'cmd'),
+    { sep: true },
+    k('←', 'ArrowLeft'), k('↑', 'ArrowUp'), k('↓', 'ArrowDown'), k('→', 'ArrowRight'),
+    k('⌫', 'Backspace'), k('Del', 'Delete'), k('↵', 'Enter'),
+    k('Home', 'Home'), k('End', 'End'), k('PgUp', 'PageUp'), k('PgDn', 'PageDown'),
+    { sep: true },
+    c('Copy', [mac ? 'cmd' : 'ctrl', 'c']), c('Paste', [mac ? 'cmd' : 'ctrl', 'v']),
+    c('Undo', [mac ? 'cmd' : 'ctrl', 'z']), c('Select all', [mac ? 'cmd' : 'ctrl', 'a']),
+    c(mac ? '⌘Tab' : 'Alt+Tab', [mac ? 'cmd' : 'alt', 'Tab']),
+    ...(mac ? [c('Spotlight', ['cmd', 'space']), c('Mission Ctrl', ['ctrl', 'ArrowUp']),
+      c('Lock', ['ctrl', 'cmd', 'q'])]
+      : [c('Start', ['cmd']), c('Desktop', ['cmd', 'd']), c('Task Mgr', ['ctrl', 'shift', 'Escape']),
+        c('Lock', ['cmd', 'l'])]),
+    { sep: true },
+    ...Array.from({ length: 12 }, (_, i) => k('F' + (i + 1), 'F' + (i + 1))),
+  ];
+}
+function renderKeybar() {
+  const bar = $('#keybar');
+  const s = App.activeSession();
+  bar.innerHTML = '';
+  for (const item of keybarSpec(s ? s.platform : 'win')) {
+    const b = document.createElement('button');
+    b.className = 'key';
+    if (item.sep) { b.className = 'key sep'; b.disabled = true; bar.appendChild(b); continue; }
+    b.textContent = item.label;
+    if (item.mod) {
+      const st = Mods.state[item.mod];
+      if (st) b.classList.add('on');
+      if (st === 2) b.classList.add('locked');
+    }
+    // Keep the soft keyboard open: don't let the button steal focus.
+    b.addEventListener('pointerdown', (e) => e.preventDefault());
+    b.addEventListener('click', () => {
+      const cur = App.activeSession();
+      if (!cur) return;
+      if (item.mod) Mods.tap(item.mod);
+      else if (item.keys) {
+        if (item.keys.length === 1) cur.send({ t: 'key', k: item.keys[0], a: 'press' });
+        else cur.send({ t: 'combo', keys: item.keys });
+      } else cur.pressKey(item.key);
+    });
+    bar.appendChild(b);
+  }
+}
+
+// --------------------------------------------------------------------------- Toolbar & sheets
+function updateToolbar() {
+  const tb = $('#toolbar');
+  tb.querySelector('[data-act=mode]').innerHTML = ICONS[prefs.mode === 'direct' ? 'direct' : 'trackpad'];
+  tb.querySelector('[data-act=keyboard]').classList.toggle('on', document.activeElement === kbd);
+  tb.querySelector('[data-act=keys]').classList.toggle('on', !$('#keybar').hidden);
+  $('#topbar [data-act=layout]').classList.toggle('on', App.layout === 'grid');
+}
+function renderSettings() {
+  const s = App.activeSession();
+  const segSel = (id, v) => $('#' + id).querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  segSel('seg-quality', prefs.quality);
+  segSel('seg-mode', prefs.mode);
+  const mon = $('#seg-monitor');
+  mon.innerHTML = '';
+  for (const m of (s && s.monitors) || []) {
+    const b = document.createElement('button');
+    b.dataset.v = String(m.i);
+    b.textContent = `${m.primary ? '★ ' : ''}${m.i}: ${m.width}×${m.height}`;
+    b.classList.toggle('on', s.mon === m.i);
+    mon.appendChild(b);
+  }
+  if (!mon.children.length) mon.innerHTML = '<button disabled>—</button>';
+  $('#speed').value = prefs.speed;
+  $('#speed-val').textContent = `(${prefs.speed.toFixed(1)}×)`;
+  $('#swap-cmd').checked = prefs.swap;
+}
+function setupChrome() {
+  document.querySelectorAll('[data-act]').forEach(b => {
+    const ic = { devices: 'devices', layout: 'layout', close: 'close', keyboard: 'keyboard', keys: 'keys',
+      mode: 'trackpad', fit: 'fit', clipboard: 'clipboard', file: 'file', settings: 'settings' }[b.dataset.act];
+    if (ic) b.innerHTML = ICONS[ic];
+    b.addEventListener('pointerdown', e => e.preventDefault()); // keep the soft keyboard open
+    b.addEventListener('click', () => onAction(b.dataset.act));
+  });
+  $('#sheet-backdrop').addEventListener('click', closeSheet);
+  document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', closeSheet));
+
+  $('#seg-quality').addEventListener('click', (e) => {
+    const v = e.target.dataset.v; if (!v) return;
+    prefs.quality = v; savePrefs();
+    for (const s of App.sessions.values()) s.send({ t: 'cfg', preset: v });
+    renderSettings();
+  });
+  $('#seg-mode').addEventListener('click', (e) => {
+    const v = e.target.dataset.v; if (!v) return;
+    prefs.mode = v; savePrefs(); renderSettings(); updateToolbar();
+    App.sessions.forEach(s => s.drawCursor());
+  });
+  $('#seg-monitor').addEventListener('click', (e) => {
+    const v = +e.target.dataset.v; const s = App.activeSession();
+    if (!v || !s) return;
+    s.mon = v; s.send({ t: 'mon', i: v }); s.resetZoom(); renderSettings();
+  });
+  $('#speed').addEventListener('input', (e) => { prefs.speed = +e.target.value; savePrefs(); renderSettings(); });
+  $('#swap-cmd').addEventListener('change', (e) => { prefs.swap = e.target.checked; savePrefs(); });
+
+  const clipSend = (fn) => () => { const s = App.activeSession(); if (s) fn(s, $('#clip-text').value); };
+  $('#clip-paste').addEventListener('click', clipSend((s, t) => s.send({ t: 'clip_set', text: t, paste: true })));
+  $('#clip-set').addEventListener('click', clipSend((s, t) => s.send({ t: 'clip_set', text: t })));
+  $('#clip-type').addEventListener('click', clipSend((s, t) => { s.send({ t: 'type', text: t }); toast('Typing…'); }));
+  $('#clip-get').addEventListener('click', clipSend((s) => s.send({ t: 'clip_get' })));
+  $('#clip-copy').addEventListener('click', async () => {
+    const text = $('#clip-text').value;
+    try { await navigator.clipboard.writeText(text); toast('Copied'); }
+    catch (_) { $('#clip-text').select(); document.execCommand('copy'); toast('Copied'); }
+  });
+
+  $('#file-input').addEventListener('change', async (e) => {
+    const s = App.activeSession();
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!s || !files.length) return;
+    for (const f of files) {
+      try {
+        const res = await uploadFile(s, f);
+        $('#file-status').textContent = res.ok ? `Saved: ${res.path}` : `Failed: ${res.error}`;
+      } catch (err) {
+        $('#file-status').textContent = `Failed: ${err.message || err}`;
+      }
+    }
+  });
+}
+function uploadFile(s, file) {
+  return new Promise((resolve, reject) => {
+    const bar = $('#file-progress');
+    bar.hidden = false;
+    $('#file-status').textContent = `Sending ${file.name}…`;
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/devices/${encodeURIComponent(s.id)}/upload?name=${encodeURIComponent(file.name)}`);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar.firstElementChild.style.width = `${100 * e.loaded / e.total}%`; };
+    xhr.onload = () => {
+      bar.hidden = true; bar.firstElementChild.style.width = '0';
+      try { resolve(JSON.parse(xhr.responseText)); } catch (_) { reject(new Error(`HTTP ${xhr.status}`)); }
+    };
+    xhr.onerror = () => { bar.hidden = true; reject(new Error('network error')); };
+    xhr.send(file);
+  });
+}
+function onAction(act) {
+  const s = App.activeSession();
+  switch (act) {
+    case 'devices': showDash(); break;
+    case 'layout': App.setLayout(App.layout === 'grid' ? 'single' : 'grid'); break;
+    case 'close': if (s) App.closeSession(s.id); break;
+    case 'keyboard': toggleKeyboard(); break;
+    case 'keys': $('#keybar').hidden = !$('#keybar').hidden; renderKeybar(); updateToolbar(); break;
+    case 'mode':
+      prefs.mode = prefs.mode === 'trackpad' ? 'direct' : 'trackpad'; savePrefs(); updateToolbar();
+      App.sessions.forEach(x => x.drawCursor());
+      toast(prefs.mode === 'trackpad' ? 'Trackpad mode: drag to move the pointer, tap to click' : 'Direct touch: tap where you want to click');
+      break;
+    case 'fit': if (s) s.resetZoom(); break;
+    case 'clipboard': openSheet('sheet-clipboard'); break;
+    case 'file':
+      if (s) { $('#file-target').textContent = s.dev.name; $('#file-status').textContent = ''; openSheet('sheet-file'); }
+      break;
+    case 'settings': renderSettings(); openSheet('sheet-settings'); break;
+  }
+}
+
+// --------------------------------------------------------------------------- App / layout
+const App = {
+  sessions: new Map(),
+  order: [],
+  activeId: null,
+  layout: 'single',
+  activeSession() { return this.sessions.get(this.activeId) || null; },
+
+  open(dev, { activate = true } = {}) {
+    if (!this.sessions.has(dev.id)) {
+      this.sessions.set(dev.id, new Session(dev));
+      this.order.push(dev.id);
+    }
+    if (activate || !this.activeId) this.activeId = dev.id;
+  },
+  closeSession(id) {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    s.close();
+    this.sessions.delete(id);
+    this.order = this.order.filter(x => x !== id);
+    if (this.activeId === id) this.activeId = this.order[this.order.length - 1] || null;
+    if (!this.sessions.size) { this.layout = 'single'; showDash(); } else this.render();
+  },
+  setActive(id) {
+    this.activeId = id;
+    if (this.layout === 'single') this.render();
+    else { this.renderPanesState(); this.renderTabs(); renderKeybar(); }
+  },
+  setLayout(l) {
+    this.layout = this.sessions.size > 1 ? l : 'single';
+    if (l === 'grid' && this.sessions.size < 2) toast('Open another device to use split view');
+    this.render();
+  },
+  visibleIds() {
+    if (this.layout === 'single') return this.activeId ? [this.activeId] : [];
+    let ids = this.order.slice(0, 4);
+    if (this.activeId && !ids.includes(this.activeId)) ids = [...ids.slice(0, 3), this.activeId];
+    return ids;
+  },
+  render() {
+    const panes = $('#panes');
+    const vis = this.visibleIds();
+    panes.className = `panes n${vis.length}${vis.length > 1 ? ' multi' : ''}`;
+    [...panes.children].forEach(c => { if (!vis.some(id => this.sessions.get(id).pane === c)) c.remove(); });
+    vis.forEach(id => panes.appendChild(this.sessions.get(id).pane));
+    const onSessionScreen = !$('#session').hidden && document.visibilityState === 'visible';
+    for (const [id, s] of this.sessions) {
+      if (vis.includes(id) && onSessionScreen) s.resume(); else s.pause();
+    }
+    this.renderPanesState();
+    this.renderTabs();
+    renderKeybar();
+    updateToolbar();
+    requestAnimationFrame(() => vis.forEach(id => this.sessions.get(id).layout()));
+  },
+  renderPanesState() {
+    for (const [id, s] of this.sessions) s.pane.classList.toggle('active', id === this.activeId);
+  },
+  renderTabs() {
+    const tabs = $('#tabs');
+    tabs.innerHTML = '';
+    for (const id of this.order) {
+      const s = this.sessions.get(id);
+      const b = document.createElement('button');
+      b.className = 'tab' + (id === this.activeId ? ' active' : '');
+      b.innerHTML = `<span class="dot ${s.status === 'online' ? 'on' : ''}"></span>`;
+      b.appendChild(document.createTextNode(s.dev.name));
+      b.addEventListener('click', () => this.setActive(id));
+      tabs.appendChild(b);
+    }
+  },
+};
+
+// --------------------------------------------------------------------------- Screens
+let dashTimer = null, thumbTimer = null, devices = [];
+function showLogin() {
+  stopDash();
+  showScreen('login');
+  $('#password').focus();
+}
+function showSession() {
+  stopDash();
+  showScreen('session');
+  App.render();
+}
+async function showDash() {
+  showScreen('dash');
+  for (const s of App.sessions.values()) s.pause();
+  $('#btn-back-session').hidden = !App.sessions.size;
+  await refreshDevices();
+  stopDash();
+  dashTimer = setInterval(refreshDevices, 4000);
+  refreshThumbs();
+  thumbTimer = setInterval(refreshThumbs, 8000);
+}
+function stopDash() { clearInterval(dashTimer); clearInterval(thumbTimer); dashTimer = thumbTimer = null; }
+
+async function refreshDevices() {
+  try {
+    const r = await api('/api/devices');
+    devices = (await r.json()).devices;
+  } catch (_) { return; }
+  const list = $('#device-list');
+  $('#empty-hint').hidden = devices.length > 0;
+  const online = devices.filter(d => d.online);
+  $('#btn-control-all').hidden = online.length < 2;
+  const seen = new Set();
+  for (const d of devices) {
+    seen.add(d.id);
+    let card = list.querySelector(`[data-id="${CSS.escape(d.id)}"]`);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card device';
+      card.dataset.id = d.id;
+      card.innerHTML = `<div class="thumb"></div><div class="meta"><span class="dot"></span>
+        <div><div class="name"></div><div class="sub"></div></div><span class="open-badge"></span></div>`;
+      card.addEventListener('click', () => {
+        const dev = devices.find(x => x.id === d.id);
+        if (!dev) return;
+        if (!dev.online && !App.sessions.has(dev.id)) { toast(`${dev.name} is offline`); return; }
+        App.open(dev);
+        showSession();
+      });
+      list.appendChild(card);
+    }
+    card.classList.toggle('offline', !d.online);
+    $('.dot', card).classList.toggle('on', d.online);
+    $('.name', card).textContent = d.name;
+    $('.sub', card).textContent = d.online
+      ? [d.os, d.monitors.length > 1 ? `${d.monitors.length} displays` : ''].filter(Boolean).join(' · ')
+      : `Offline${d.last_seen ? ' · last seen ' + ago(d.last_seen) : ''}`;
+    $('.open-badge', card).textContent = App.sessions.has(d.id) ? 'Open' : '';
+    const th = $('.thumb', card);
+    if (!d.online && !th.style.backgroundImage) th.textContent = 'Offline';
+  }
+  list.querySelectorAll('.device').forEach(c => { if (!seen.has(c.dataset.id)) c.remove(); });
+}
+function refreshThumbs() {
+  for (const d of devices.filter(x => x.online)) {
+    const img = new Image();
+    img.onload = () => {
+      const th = document.querySelector(`.device[data-id="${CSS.escape(d.id)}"] .thumb`);
+      if (th) { th.style.backgroundImage = `url(${img.src})`; th.textContent = ''; }
+    };
+    img.src = `/api/devices/${encodeURIComponent(d.id)}/thumb?t=${Date.now()}`;
+  }
+}
+function ago(ts) {
+  const s = Date.now() / 1000 - ts;
+  if (s < 90) return 'just now';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+// --------------------------------------------------------------------------- Boot
+function fixViewport() {
+  const vv = window.visualViewport;
+  const h = vv ? vv.height : window.innerHeight;
+  document.documentElement.style.setProperty('--vvh', `${h}px`);
+  $('#app').style.top = `${vv ? vv.offsetTop : 0}px`;
+}
+async function boot() {
+  setupChrome();
+  updateToolbar();
+  fixViewport();
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', fixViewport);
+    visualViewport.addEventListener('scroll', fixViewport);
+  }
+  window.addEventListener('resize', fixViewport);
+  document.addEventListener('gesturestart', e => e.preventDefault());
+  document.addEventListener('visibilitychange', () => {
+    if (!$('#session').hidden) App.render();
+  });
+
+  $('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = $('#login-error');
+    err.hidden = true;
+    const r = await api('/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: $('#password').value }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j.ok) { $('#password').value = ''; showDash(); }
+    else { err.textContent = j.error || 'Sign-in failed'; err.hidden = false; }
+  });
+  $('#btn-logout').addEventListener('click', async () => {
+    for (const id of [...App.order]) App.closeSession(id);
+    await api('/api/logout', { method: 'POST' });
+    showLogin();
+  });
+  $('#btn-back-session').addEventListener('click', showSession);
+  $('#btn-control-all').addEventListener('click', () => {
+    devices.filter(d => d.online).forEach(d => App.open(d, { activate: false }));
+    App.layout = 'grid';
+    showSession();
+  });
+
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  try {
+    const me = await (await fetch('/api/me', { credentials: 'same-origin' })).json();
+    if (me.authed) showDash(); else showLogin();
+  } catch (_) {
+    showLogin();
+  }
+}
+boot();

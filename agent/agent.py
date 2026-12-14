@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""
+HomeDesk agent: runs on each computer you want to control (macOS, Windows, Linux/X11).
+
+It connects OUT to your hub, so it works from any network without port
+forwarding. It streams the screen (only the regions that changed, as JPEG) and
+injects mouse/keyboard input sent by the web app.
+
+    python agent.py setup          # asks for hub URL + device token, saves them
+    python agent.py                # run (uses saved config)
+    python agent.py --hub URL --token TOKEN
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import io
+import json
+import logging
+import math
+import os
+import platform
+import re
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+VERSION = "1.0.0"
+log = logging.getLogger("agent")
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform.startswith("win")
+CONFIG = Path(os.environ.get("HOMEDESK_AGENT_CONFIG", Path.home() / ".homedesk" / "agent.json"))
+
+if IS_WIN:
+    # Must happen before any capture/input so screen and mouse coordinates
+    # agree on high-DPI (scaled) displays.
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+
+import aiohttp  # noqa: E402
+import mss  # noqa: E402
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+B_FRAME, B_THUMB, B_FILE = 1, 2, 3
+MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
+TILE = 32                 # change-detection granularity (pixels, after scaling)
+IDLE_FPS = 4              # capture rate when nothing is happening
+REFINE_AFTER = 0.8        # seconds of stillness before sending a crisp frame
+DOWNLOAD_DIR = Path.home() / "Downloads" / "HomeDesk"
+
+
+# --------------------------------------------------------------------------- #
+# Screen capture (runs on one dedicated thread; mss is not thread-safe)
+# --------------------------------------------------------------------------- #
+class Screen:
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="capture")
+        self._local = threading.local()
+        self.monitors: list[dict] = []
+        self._refresh_at = 0.0
+
+    def _sct(self):
+        if getattr(self._local, "sct", None) is None:
+            self._local.sct = (getattr(mss, "MSS", None) or mss.mss)()
+        return self._local.sct
+
+    def refresh_monitors(self, force: bool = False) -> bool:
+        """Re-enumerate displays (e.g. MacBook plugged into a monitor). Thread: capture."""
+        now = time.time()
+        if not force and now - self._refresh_at < 10:
+            return False
+        self._refresh_at = now
+        old = getattr(self._local, "sct", None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._local.sct = None
+        mons = []
+        for i, m in enumerate(self._sct().monitors[1:], start=1):
+            mons.append({"i": i, "left": m["left"], "top": m["top"], "width": m["width"],
+                         "height": m["height"], "primary": bool(m.get("is_primary"))})
+        if mons and not any(m["primary"] for m in mons):
+            # Prefer the monitor at the origin as "primary".
+            (next((m for m in mons if m["left"] == 0 and m["top"] == 0), mons[0]))["primary"] = True
+        changed = mons != self.monitors
+        self.monitors = mons
+        return changed
+
+    def primary(self) -> int:
+        return next((m["i"] for m in self.monitors if m["primary"]), 1)
+
+    def monitor(self, i: int) -> dict:
+        for m in self.monitors:
+            if m["i"] == i:
+                return m
+        return self.monitors[0]
+
+    def grab(self, i: int, max_w: int, max_h: int) -> np.ndarray:
+        m = self.monitor(i)
+        shot = self._sct().grab({k: m[k] for k in ("left", "top", "width", "height")})
+        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
+        w, h = shot.size
+        # Downscale by a whole factor (box filter): several times faster than
+        # arbitrary resampling and crisp for text. Retina 2880px -> 1440px etc.
+        k = max(1, math.ceil(max(w / max_w, h / max_h) - 0.02))
+        if k > 1:
+            img = img.reduce(k)
+        return np.asarray(img)
+
+
+def changed_rects(prev: np.ndarray, cur: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Return rectangles (x, y, w, h) covering pixels that differ."""
+    if np.array_equal(prev, cur):
+        return []
+    h, w = cur.shape[:2]
+    ty, tx = -(-h // TILE), -(-w // TILE)
+    pad = np.zeros((ty * TILE, tx * TILE * 3), dtype=bool)
+    pad[:h, :w * 3] = (prev != cur).reshape(h, w * 3)
+    tiles = pad.reshape(ty, TILE, tx, TILE * 3).any(axis=(1, 3))
+    if not tiles.any():
+        return []
+    if tiles.mean() > 0.45:
+        return [(0, 0, w, h)]
+
+    def runs(row):
+        cols = np.flatnonzero(row)
+        out, start, last = [], None, None
+        for c in cols:
+            if start is None:
+                start = last = c
+            elif c - last <= 2:      # bridge small gaps: fewer, larger rects
+                last = c
+            else:
+                out.append((start, last))
+                start = last = c
+        if start is not None:
+            out.append((start, last))
+        return out
+
+    rects, open_ = [], {}
+    for r in range(ty):
+        nxt = {}
+        for run in runs(tiles[r]):
+            nxt[run] = (open_[run][0], r) if run in open_ else (r, r)
+        for run, (r0, r1) in open_.items():
+            if run not in nxt:
+                rects.append((run, r0, r1))
+        open_ = nxt
+    rects += [(run, r0, r1) for run, (r0, r1) in open_.items()]
+
+    if len(rects) > 24:
+        ys, xs = np.nonzero(tiles)
+        rects = [((xs.min(), xs.max()), ys.min(), ys.max())]
+    out = []
+    for (c0, c1), r0, r1 in rects:
+        x, y = c0 * TILE, r0 * TILE
+        out.append((x, y, min(w, (c1 + 1) * TILE) - x, min(h, (r1 + 1) * TILE) - y))
+    return out
+
+
+def encode_jpeg(arr: np.ndarray, quality: int) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "JPEG", quality=quality, subsampling=2 if quality < 85 else 0)
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# Input injection
+# --------------------------------------------------------------------------- #
+class Input:
+    SPECIAL = {
+        "enter": "enter", "backspace": "backspace", "tab": "tab", "escape": "esc", "esc": "esc",
+        " ": "space", "space": "space", "spacebar": "space",
+        "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+        "up": "up", "down": "down", "left": "left", "right": "right",
+        "delete": "delete", "home": "home", "end": "end", "pageup": "page_up", "pagedown": "page_down",
+        "shift": "shift", "control": "ctrl", "ctrl": "ctrl", "alt": "alt", "option": "alt",
+        "altgraph": "alt_gr", "meta": "cmd", "os": "cmd", "cmd": "cmd", "win": "cmd", "super": "cmd",
+        "capslock": "caps_lock", "insert": "insert", "printscreen": "print_screen",
+        "contextmenu": "menu", "pause": "pause", "numlock": "num_lock", "scrolllock": "scroll_lock",
+        "audiovolumeup": "media_volume_up", "audiovolumedown": "media_volume_down",
+        "audiovolumemute": "media_volume_mute", "mediaplaypause": "media_play_pause",
+        "mediatracknext": "media_next", "mediatrackprevious": "media_previous",
+        **{f"f{i}": f"f{i}" for i in range(1, 21)},
+    }
+
+    def __init__(self, screen: Screen):
+        from pynput import keyboard, mouse  # imported late: needs a display session
+
+        self.kb_mod, self.mouse_mod = keyboard, mouse
+        self.kb = keyboard.Controller()
+        self.mouse = mouse.Controller()
+        self.screen = screen
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="input")
+        self.held_keys: set = set()
+        self.held_buttons: set = set()
+        self._acc_x = self._acc_y = 0.0
+        # Browser wheel pixels per native scroll unit.
+        self.px_per_unit = 10.0 if IS_MAC else 100.0
+        self.fractional = IS_WIN  # Windows accepts sub-notch (smooth) wheel deltas
+        self.xdisplay = None
+        if not (IS_MAC or IS_WIN):
+            # On X11 pynput sends characters as synthetic events that many apps
+            # ignore; XTest input is indistinguishable from a real keyboard.
+            try:
+                import Xlib.display
+                self.xdisplay = Xlib.display.Display()
+            except Exception:  # noqa: BLE001
+                self.xdisplay = None
+
+    def submit(self, fn, *a):
+        fut = self.pool.submit(fn, *a)
+        fut.add_done_callback(lambda f: f.exception() and log.warning("input error: %r", f.exception()))
+
+    def to_abs(self, mon: int, x: float, y: float) -> tuple[int, int]:
+        m = self.screen.monitor(mon)
+        x = min(max(float(x), 0.0), 0.9999)
+        y = min(max(float(y), 0.0), 0.9999)
+        return int(m["left"] + x * m["width"]), int(m["top"] + y * m["height"])
+
+    def cursor(self, mon: int):
+        try:
+            px, py = self.mouse.position
+        except Exception:  # noqa: BLE001
+            return None
+        m = self.screen.monitor(mon)
+        return (round((px - m["left"]) / m["width"], 5), round((py - m["top"]) / m["height"], 5))
+
+    def key(self, name: str):
+        if not name:
+            return None
+        if len(name) == 1:
+            return self.kb_mod.KeyCode.from_char(name)
+        attr = self.SPECIAL.get(name.lower())
+        return getattr(self.kb_mod.Key, attr, None) if attr else None
+
+    def button(self, b: str):
+        return getattr(self.mouse_mod.Button, b if b in ("left", "right", "middle") else "left")
+
+    # Each method below runs on the input thread, in arrival order.
+    def move(self, mon, x, y):
+        self.mouse.position = self.to_abs(mon, x, y)
+
+    def press(self, b, down: bool):
+        btn = self.button(b)
+        if down:
+            self.mouse.press(btn)
+            self.held_buttons.add(btn)
+        else:
+            self.mouse.release(btn)
+            self.held_buttons.discard(btn)
+
+    def click(self, b, n):
+        self.mouse.click(self.button(b), max(1, min(int(n), 3)))
+
+    def scroll(self, dx, dy):
+        # Browser convention: +dy = scroll content down. pynput: +dy = up.
+        self._acc_x += float(dx) / self.px_per_unit
+        self._acc_y += -float(dy) / self.px_per_unit
+        if self.fractional:
+            sx, sy = self._acc_x, self._acc_y
+        else:
+            sx, sy = int(self._acc_x), int(self._acc_y)
+        if sx or sy:
+            self._acc_x -= sx
+            self._acc_y -= sy
+            self.mouse.scroll(sx, sy)
+
+    def _xtest_key(self, k, down: bool) -> bool:
+        """X11 only: send a character key through XTest. Returns False if not possible."""
+        if self.xdisplay is None or not isinstance(k, self.kb_mod.KeyCode) or not k.char:
+            return False
+        from Xlib import X, XK
+        from Xlib.ext import xtest
+        try:
+            mapping = self.kb.keyboard_mapping.get(self.kb._keysym(k))
+        except Exception:  # noqa: BLE001
+            mapping = None
+        if not mapping or mapping[1] & ~1:  # unmapped, or needs AltGr etc.
+            return False
+        keycode, shift = mapping
+        shift_kc = self.xdisplay.keysym_to_keycode(XK.XK_Shift_L)
+        if down:
+            if shift & 1:
+                xtest.fake_input(self.xdisplay, X.KeyPress, shift_kc)
+            xtest.fake_input(self.xdisplay, X.KeyPress, keycode)
+        else:
+            xtest.fake_input(self.xdisplay, X.KeyRelease, keycode)
+            if shift & 1:
+                xtest.fake_input(self.xdisplay, X.KeyRelease, shift_kc)
+        self.xdisplay.sync()
+        return True
+
+    def _press(self, k):
+        if not self._xtest_key(k, True):
+            self.kb.press(k)
+
+    def _release(self, k):
+        if not self._xtest_key(k, False):
+            self.kb.release(k)
+
+    def key_action(self, name, action):
+        k = self.key(name)
+        if k is None:
+            log.debug("unmapped key %r", name)
+            return
+        if action in ("down", "press"):
+            self._press(k)
+            self.held_keys.add(k)
+        if action in ("up", "press"):
+            self._release(k)
+            self.held_keys.discard(k)
+
+    def combo(self, names):
+        keys = [k for k in (self.key(n) for n in names[:6]) if k is not None]
+        for k in keys:
+            self._press(k)
+            time.sleep(0.01)
+        for k in reversed(keys):
+            self._release(k)
+
+    def type_text(self, text: str):
+        for i, part in enumerate(text.split("\n")):
+            if i:
+                self.kb.press(self.kb_mod.Key.enter)
+                self.kb.release(self.kb_mod.Key.enter)
+            if not part:
+                continue
+            if self.xdisplay is None:
+                self.kb.type(part)
+                continue
+            for ch in part:
+                k = self.kb_mod.KeyCode.from_char(ch)
+                if self._xtest_key(k, True):
+                    self._xtest_key(k, False)
+                else:
+                    self.kb.type(ch)
+
+    def release_all(self):
+        for k in list(self.held_keys):
+            try:
+                self._release(k)
+            except Exception:  # noqa: BLE001
+                pass
+        for b in list(self.held_buttons):
+            try:
+                self.mouse.release(b)
+            except Exception:  # noqa: BLE001
+                pass
+        self.held_keys.clear()
+        self.held_buttons.clear()
+
+
+def clipboard_get() -> str:
+    import pyperclip
+    return pyperclip.paste() or ""
+
+
+def clipboard_set(text: str) -> None:
+    import pyperclip
+    pyperclip.copy(text)
+
+
+def safe_filename(name: str) -> str:
+    name = re.split(r"[\\/]", name)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).strip().lstrip(".")
+    return name[:180] or "upload.bin"
+
+
+# --------------------------------------------------------------------------- #
+# Viewer session (one per connected phone/browser tab)
+# --------------------------------------------------------------------------- #
+# (max width, max height, JPEG quality, max fps)
+PRESETS = {"low": (1280, 800, 45, 12), "balanced": (1920, 1200, 60, 20), "high": (3840, 2400, 80, 30)}
+
+
+class Viewer:
+    def __init__(self, agent: "Agent", vid: int):
+        self.agent, self.vid = agent, vid
+        self.mon = agent.screen.primary()
+        self.max_w, self.max_h, self.quality, self.fps = PRESETS["balanced"]
+        self.inflight = 0
+        self.paused = False
+        self.prev: np.ndarray | None = None
+        self.force_full = True
+        self.last_change = 0.0
+        self.last_input = time.time()
+        self.last_sent = 0.0
+        self.refined = True
+        self.last_cursor = None
+        self.task = asyncio.create_task(self.run())
+
+    def send(self, msg: dict):
+        self.agent.send_json({"type": "to_viewer", "vid": self.vid, "msg": msg})
+
+    def capture(self) -> bytes | None:
+        """Thread: capture. Returns a frame packet or None if nothing changed."""
+        scr = self.agent.screen
+        if scr.refresh_monitors():
+            self.agent.loop.call_soon_threadsafe(self.agent.monitors_changed)
+        arr = scr.grab(self.mon, self.max_w, self.max_h)
+        h, w = arr.shape[:2]
+        now = time.time()
+        quality = self.quality
+        if self.force_full or self.prev is None or self.prev.shape != arr.shape:
+            rects = [(0, 0, w, h)]
+            self.force_full = False
+        else:
+            rects = changed_rects(self.prev, arr)
+            if not rects:
+                if not self.refined and now - self.last_change > REFINE_AFTER:
+                    # Screen went still: replace the compressed patches with a crisp copy.
+                    self.refined = True
+                    if self.quality < 85:
+                        rects, quality = [(0, 0, w, h)], 88
+                if not rects:
+                    return None
+            else:
+                self.last_change = now
+                self.refined = False
+        self.prev = arr
+        parts = [struct.pack(">BIHHH", B_FRAME, self.vid, w, h, len(rects))]
+        for x, y, rw, rh in rects:
+            data = encode_jpeg(arr[y:y + rh, x:x + rw], quality)
+            parts.append(struct.pack(">HHHHI", x, y, rw, rh, len(data)))
+            parts.append(data)
+        return b"".join(parts)
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        next_t = 0.0
+        try:
+            while True:
+                now = time.monotonic()
+                if next_t > now:
+                    await asyncio.sleep(next_t - now)
+                active = time.time() - max(self.last_change, self.last_input) < 2
+                next_t = time.monotonic() + 1.0 / (self.fps if active else IDLE_FPS)
+                if self.paused:
+                    next_t = time.monotonic() + 0.25
+                    continue
+                self.update_cursor()
+                if self.inflight >= MAX_INFLIGHT:
+                    if time.time() - self.last_sent > 5:
+                        self.inflight = 0  # lost acks; resynchronise
+                        self.force_full = True
+                    continue
+                try:
+                    packet = await loop.run_in_executor(self.agent.screen.pool, self.capture)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("capture failed: %r", e)
+                    await asyncio.sleep(1)
+                    continue
+                if packet:
+                    self.inflight += 1
+                    self.last_sent = time.time()
+                    self.agent.send_bytes(packet)
+        except asyncio.CancelledError:
+            pass
+
+    def update_cursor(self):
+        inp = self.agent.input
+        if not inp:
+            return
+        pos = inp.cursor(self.mon)
+        if pos and pos != self.last_cursor:
+            self.last_cursor = pos
+            self.send({"t": "cursor", "x": pos[0], "y": pos[1]})
+
+    def handle(self, m: dict):
+        t = m.get("t")
+        inp = self.agent.input
+        if t == "ack":
+            self.inflight = max(0, self.inflight - 1)
+            return
+        if t in ("move", "down", "up", "click", "scroll", "key", "combo", "type"):
+            self.last_input = time.time()
+            if not inp:
+                self.send({"t": "toast", "msg": "Input control is not available on this device."})
+                return
+            if t in ("down", "up", "click") and "x" in m:
+                inp.submit(inp.move, self.mon, m["x"], m["y"])
+            if t == "move":
+                inp.submit(inp.move, self.mon, m["x"], m["y"])
+            elif t in ("down", "up"):
+                inp.submit(inp.press, m.get("b", "left"), t == "down")
+            elif t == "click":
+                inp.submit(inp.click, m.get("b", "left"), m.get("n", 1))
+            elif t == "scroll":
+                inp.submit(inp.scroll, m.get("dx", 0), m.get("dy", 0))
+            elif t == "key":
+                inp.submit(inp.key_action, str(m.get("k", "")), m.get("a", "press"))
+            elif t == "combo":
+                inp.submit(inp.combo, [str(k) for k in m.get("keys", [])])
+            elif t == "type":
+                inp.submit(inp.type_text, str(m.get("text", ""))[:20000])
+        elif t == "cfg":
+            preset = PRESETS.get(m.get("preset", ""), None)
+            if preset:
+                self.max_w, self.max_h, self.quality, self.fps = preset
+            self.max_w = int(min(max(m.get("max_w", self.max_w), 320), 3840))
+            self.max_h = int(min(max(m.get("max_h", self.max_h), 240), 2400))
+            self.quality = int(min(max(m.get("q", self.quality), 20), 95))
+            self.fps = int(min(max(m.get("fps", self.fps), 1), 60))
+            self.force_full = True
+        elif t == "mon":
+            if any(x["i"] == m.get("i") for x in self.agent.screen.monitors):
+                self.mon = m["i"]
+                self.force_full = True
+                self.last_cursor = None
+            self.send({"t": "state", "mon": self.mon})
+        elif t == "refresh":
+            self.force_full = True
+        elif t == "pause":
+            self.paused = True
+        elif t == "resume":
+            self.paused = False
+            self.force_full = True
+            self.inflight = 0
+        elif t == "release":
+            if inp:
+                inp.submit(inp.release_all)
+        elif t == "clip_get":
+            asyncio.create_task(self._clip_get())
+        elif t == "clip_set":
+            asyncio.create_task(self._clip_set(str(m.get("text", ""))[:1_000_000], bool(m.get("paste"))))
+
+    async def _clip_get(self):
+        try:
+            text = await asyncio.get_running_loop().run_in_executor(None, clipboard_get)
+            self.send({"t": "clip", "text": text[:1_000_000]})
+        except Exception as e:  # noqa: BLE001
+            self.send({"t": "toast", "msg": f"Couldn't read clipboard: {e}"})
+
+    async def _clip_set(self, text: str, paste: bool):
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, clipboard_set, text)
+            inp = self.agent.input
+            if paste and inp:
+                inp.submit(inp.combo, ["cmd" if IS_MAC else "ctrl", "v"])
+            self.send({"t": "toast", "msg": "Pasted on remote" if paste else "Remote clipboard updated"})
+        except Exception as e:  # noqa: BLE001
+            self.send({"t": "toast", "msg": f"Couldn't set clipboard: {e}"})
+
+    def close(self):
+        self.task.cancel()
+
+
+# --------------------------------------------------------------------------- #
+# Agent connection
+# --------------------------------------------------------------------------- #
+class Agent:
+    def __init__(self, hub: str, token: str):
+        self.url = re.sub(r"^http", "ws", hub.rstrip("/")) + "/ws/agent"
+        if not self.url.startswith("ws"):
+            self.url = "wss://" + self.url
+        self.token = token
+        self.screen = Screen()
+        self.input: Input | None = None
+        self.viewers: dict[int, Viewer] = {}
+        self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.files: dict[int, tuple] = {}
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    # outgoing ---------------------------------------------------------- #
+    def send_json(self, obj: dict):
+        self.queue.put_nowait(json.dumps(obj, separators=(",", ":")))
+
+    def send_bytes(self, data: bytes):
+        self.queue.put_nowait(data)
+
+    async def _pump(self, ws):
+        while True:
+            item = await self.queue.get()
+            if isinstance(item, bytes):
+                await ws.send_bytes(item)
+            else:
+                await ws.send_str(item)
+
+    def monitors_changed(self):
+        log.info("Displays changed: %s", self.screen.monitors)
+        self.send_json({"type": "info", "monitors": self.screen.monitors})
+        for v in self.viewers.values():
+            if not any(m["i"] == v.mon for m in self.screen.monitors):
+                v.mon = self.screen.primary()
+            v.force_full = True
+
+    # lifecycle ----------------------------------------------------------- #
+    async def run_forever(self):
+        self.loop = asyncio.get_running_loop()
+        await self.loop.run_in_executor(self.screen.pool, self.screen.refresh_monitors, True)
+        try:
+            self.input = Input(self.screen)
+        except Exception as e:  # noqa: BLE001
+            log.error("Input control unavailable (%s). View-only mode.", e)
+        delay = 1
+        ctx = make_ssl_context()
+        while True:
+            try:
+                await self.session(ctx)
+                delay = 1
+            except PermissionError as e:
+                log.error("%s", e)
+                delay = 60
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+                log.warning("Hub connection failed: %s", e)
+            except Exception:  # noqa: BLE001
+                log.exception("Unexpected error")
+            finally:
+                for v in self.viewers.values():
+                    v.close()
+                self.viewers.clear()
+                if self.input:
+                    self.input.submit(self.input.release_all)
+            log.info("Reconnecting in %ds", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    async def session(self, ctx):
+        timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_connect=15)
+        async with aiohttp.ClientSession(timeout=timeout) as http:
+            async with http.ws_connect(self.url, heartbeat=20, ssl=ctx,
+                                       max_msg_size=64 * 1024 * 1024) as ws:
+                await ws.send_json({
+                    "type": "hello", "token": self.token, "version": VERSION,
+                    "os": os_label(), "hostname": socket.gethostname(),
+                    "monitors": self.screen.monitors,
+                })
+                first = await asyncio.wait_for(ws.receive(), 15)
+                if first.type != aiohttp.WSMsgType.TEXT:
+                    raise ConnectionError("hub closed the connection")
+                msg = json.loads(first.data)
+                if msg.get("type") != "welcome":
+                    raise PermissionError(f"Hub refused this device: {msg.get('error')}. "
+                                          "Check the token (python hub.py add-device ...).")
+                log.info("Connected to hub as '%s'", msg.get("name"))
+                self.queue = asyncio.Queue()
+                pump = asyncio.create_task(self._pump(ws))
+                try:
+                    async for m in ws:
+                        if m.type == aiohttp.WSMsgType.TEXT:
+                            self.on_text(json.loads(m.data))
+                        elif m.type == aiohttp.WSMsgType.BINARY:
+                            self.on_binary(m.data)
+                        elif m.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
+                            break
+                finally:
+                    pump.cancel()
+                    for f in self.files.values():
+                        f[0].close()
+                    self.files.clear()
+                log.info("Disconnected from hub")
+
+    # incoming ------------------------------------------------------------ #
+    def on_text(self, m: dict):
+        t = m.get("type")
+        if t == "in":
+            v = self.viewers.get(m.get("vid"))
+            if v and isinstance(m.get("msg"), dict):
+                v.handle(m["msg"])
+        elif t == "viewer_join":
+            log.info("Viewer %s connected", m["vid"])
+            self.viewers[m["vid"]] = Viewer(self, m["vid"])
+            self.viewers[m["vid"]].send({"t": "state", "mon": self.viewers[m["vid"]].mon,
+                                         "platform": sys.platform})
+        elif t == "viewer_leave":
+            v = self.viewers.pop(m["vid"], None)
+            if v:
+                log.info("Viewer %s left", m["vid"])
+                v.close()
+                if not self.viewers and self.input:
+                    self.input.submit(self.input.release_all)
+        elif t == "thumb":
+            asyncio.create_task(self.send_thumb())
+        elif t == "file_start":
+            self.file_start(m)
+        elif t == "file_end":
+            self.file_end(m["tid"])
+
+    def on_binary(self, data: bytes):
+        if len(data) >= 5 and data[0] == B_FILE:
+            tid = struct.unpack_from(">I", data, 1)[0]
+            f = self.files.get(tid)
+            if f:
+                f[0].write(data[5:])
+
+    async def send_thumb(self):
+        def grab():
+            self.screen.refresh_monitors()
+            arr = self.screen.grab(self.screen.primary(), 480, 300)
+            return encode_jpeg(arr, 55)
+        try:
+            data = await self.loop.run_in_executor(self.screen.pool, grab)
+            self.send_bytes(struct.pack(">BI", B_THUMB, 0) + data)
+        except Exception as e:  # noqa: BLE001
+            log.warning("thumbnail failed: %r", e)
+
+    def file_start(self, m: dict):
+        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        name = safe_filename(str(m.get("name", "")))
+        part = DOWNLOAD_DIR / f".{name}.{m['tid']}.part"
+        self.files[m["tid"]] = (open(part, "wb"), part, name)
+        log.info("Receiving file %s", name)
+
+    def file_end(self, tid: int):
+        entry = self.files.pop(tid, None)
+        if not entry:
+            self.send_json({"type": "file_error", "tid": tid, "error": "unknown transfer"})
+            return
+        fh, part, name = entry
+        fh.close()
+        stem, ext = os.path.splitext(name)
+        dest, n = DOWNLOAD_DIR / name, 1
+        while dest.exists():
+            dest = DOWNLOAD_DIR / f"{stem} ({n}){ext}"
+            n += 1
+        os.replace(part, dest)
+        log.info("Saved %s", dest)
+        self.send_json({"type": "file_done", "tid": tid, "path": str(dest)})
+
+
+# --------------------------------------------------------------------------- #
+def os_label() -> str:
+    if IS_MAC:
+        return f"macOS {platform.mac_ver()[0]}"
+    if IS_WIN:
+        return f"Windows {platform.release()}"
+    return f"{platform.system()} {platform.release()}"
+
+
+def make_ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def check_mac_permissions():
+    """macOS needs Screen Recording + Accessibility permission for this Python."""
+    exe = os.path.realpath(sys.executable)
+    try:
+        import Quartz
+        if not Quartz.CGPreflightScreenCaptureAccess():
+            Quartz.CGRequestScreenCaptureAccess()
+            log.warning("Screen Recording permission missing (you'll only see the wallpaper). Grant it in "
+                        "System Settings > Privacy & Security > Screen & System Audio Recording for:\n  %s\n"
+                        "then restart the agent.", exe)
+    except Exception as e:  # noqa: BLE001
+        log.debug("screen permission check skipped: %r", e)
+    try:
+        from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
+        if not AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True}):
+            log.warning("Accessibility permission missing (mouse/keyboard won't work). Grant it in "
+                        "System Settings > Privacy & Security > Accessibility for:\n  %s", exe)
+    except Exception as e:  # noqa: BLE001
+        log.debug("accessibility check skipped: %r", e)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="HomeDesk agent")
+    ap.add_argument("cmd", nargs="?", choices=["run", "setup"], default="run")
+    ap.add_argument("--hub", help="hub URL, e.g. https://lenovo.tailnet.ts.net")
+    ap.add_argument("--token", help="device token from 'hub.py add-device'")
+    ap.add_argument("--log", help="write the log to this file instead of the console")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    handlers = None
+    if args.log:
+        from logging.handlers import RotatingFileHandler
+        Path(args.log).parent.mkdir(parents=True, exist_ok=True)
+        handlers = [RotatingFileHandler(args.log, maxBytes=2_000_000, backupCount=2, encoding="utf-8")]
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+
+    if args.cmd == "setup":
+        cfg["hub"] = args.hub or input(f"Hub URL [{cfg.get('hub', '')}]: ").strip() or cfg.get("hub")
+        cfg["token"] = args.token or input("Device token: ").strip() or cfg.get("token")
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(cfg, indent=2), "utf-8")
+        try:
+            os.chmod(CONFIG, 0o600)
+        except OSError:
+            pass
+        print(f"Saved {CONFIG}")
+        return
+
+    hub = args.hub or os.environ.get("HOMEDESK_HUB") or cfg.get("hub")
+    token = args.token or os.environ.get("HOMEDESK_TOKEN") or cfg.get("token")
+    if not hub or not token:
+        sys.exit("No hub/token configured. Run: python agent.py setup")
+    if hub.startswith("http://") and not re.match(r"http://(localhost|127\.|\[::1\]|100\.|[\w-]+\.ts\.net)", hub):
+        log.warning("Hub URL is plain http:// - use https:// (or Tailscale) outside your home network.")
+    if IS_MAC:
+        check_mac_permissions()
+    log.info("HomeDesk agent %s on %s, hub %s", VERSION, os_label(), hub)
+    try:
+        asyncio.run(Agent(hub, token).run_forever())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

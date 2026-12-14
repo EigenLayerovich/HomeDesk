@@ -1,0 +1,185 @@
+# HomeDesk
+
+A small, self-hosted alternative to TeamViewer for your own computers.
+
+* Control your **Windows laptop** and your **MacBook** from an **iPhone**, an **Android** phone or any browser.
+* Use **several computers at once**: switch between them with tabs, or use **split view** to see them side by side (portrait: stacked, landscape: next to each other).
+* Works from anywhere: computers connect *out* to your hub, so a MacBook on hotel Wi-Fi or a phone hotspot needs no port forwarding.
+* No accounts, no cloud service, no subscription. Everything runs on your machines.
+
+```
+   iPhone / Android / browser                      MacBook (on the go)
+            │  HTTPS + WebSocket                          │ agent dials out
+            ▼                                             ▼
+   ┌──────────────────────────── Hub ─────────────────────────────┐
+   │  web app · login · device list · relays screen and input      │
+   └──────────────────── runs on the home Lenovo ─────────────────┘
+                                   ▲
+                                   │ agent (same machine)
+                          Lenovo (Windows, always on)
+```
+
+| Part | What it does | Where it runs |
+|------|--------------|---------------|
+| `hub/` | Login, device list, relays screen and input, serves the web app | The always-on Lenovo (or a cheap VPS) |
+| `agent/` | Captures the screen, sends only the parts that changed, injects mouse and keyboard input | Each computer you want to control |
+| `web/` | The remote-control app (installable to your home screen) | Opened from the hub in Safari/Chrome |
+
+## Features
+
+* **Touch controls made for phones**
+  * *Trackpad mode* (default): drag to move the pointer, tap = click, double-tap and hold = drag, two-finger tap or long press = right-click, two-finger drag = scroll, pinch = zoom (the view follows the pointer), three-finger tap = keyboard.
+  * *Direct touch*: tap exactly where you want to click.
+* **Keyboard**: the phone keyboard works with autocorrect and predictive text. A special-keys bar has Esc, Tab, arrows, F1–F12, sticky Ctrl/Alt/Shift/⌘-or-Win (tap = once, double-tap = locked) and shortcuts (Copy, Paste, Alt+Tab or ⌘Tab, Spotlight, Task Manager, Lock…). The bar matches the remote system (Mac or Windows).
+* **Desktop browsers**: real mouse, wheel and keyboard pass-through. An option swaps ⌘ and Ctrl when you drive Windows from a Mac keyboard.
+* **Multiple devices**: a dashboard with live thumbnails, *Control all*, tabs, and a 2–4 pane split view. Devices you aren't looking at are paused, so they use no data.
+* **Clipboard**: send text and paste it on the remote, type it out, or fetch the remote clipboard. This also lets you copy from the Mac and paste on the Lenovo.
+* **Send files** from your phone to a computer's `Downloads/HomeDesk` folder.
+* **Multiple monitors**: choose which display to view.
+* **Efficient streaming**: only changed screen areas are sent (often a few KB per update instead of about 100 KB), with flow control so the picture never lags behind on slow mobile networks, and a sharp repaint once the screen goes still. Three quality presets: Data saver, Balanced and Sharp.
+* **Automatic reconnect** on both sides. If a laptop sleeps or changes networks, it reappears on its own.
+
+## Security model
+
+* One web login password (scrypt-hashed). Sessions are signed HttpOnly, SameSite=Strict cookies valid for 30 days. Repeated wrong passwords trigger a growing lockout.
+* Each computer has its **own revocable token**: `hub.py remove-device ID` disconnects it within seconds.
+* Cross-site requests and WebSockets are rejected (Origin checks). Strict CSP, no third-party scripts.
+* **Always put HTTPS (or Tailscale) in front of the hub** when using it outside your home network. The options below all do this.
+* `hub.py logout-all` signs out every browser.
+
+---
+
+## Setup (about 15 minutes)
+
+You need **Python 3.10+** on each computer: [python.org](https://www.python.org/downloads/). On Windows, tick *"Add python.exe to PATH"*.
+
+### 1. On the Lenovo (hub + agent)
+
+Copy this folder to the Lenovo, open PowerShell in it and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Role both
+```
+
+The script:
+* asks for the **login password** you'll use on your phone,
+* registers the Lenovo itself as a device,
+* sets up the hub and agent to start automatically when you log in (Task Scheduler, restart on failure).
+
+Test it: open <http://localhost:8765> on the Lenovo.
+
+Recommended Windows settings for an always-on host:
+* **Settings → System → Power → Sleep: Never** (when plugged in).
+* Keep Windows logged in. See *Limitations* about the lock screen.
+
+### 2. Make the hub reachable from anywhere: Tailscale (recommended)
+
+[Tailscale](https://tailscale.com) is free for personal use and creates a private encrypted network between your devices. Nothing is exposed to the public internet.
+
+1. Install Tailscale on the **Lenovo, the MacBook, your iPhone and/or Android phone**, and sign in to the same account on all of them.
+2. On the Lenovo (PowerShell or cmd):
+   ```
+   tailscale serve --bg 8765
+   ```
+   This gives you an HTTPS address like `https://lenovo.tail1234.ts.net`. `tailscale serve status` shows it.
+3. That address is your **hub URL** from now on.
+
+<details>
+<summary>Alternatives: Cloudflare Tunnel or a VPS</summary>
+
+* **Cloudflare Tunnel** (needs a domain on Cloudflare): `cloudflared tunnel --url http://localhost:8765` or a named tunnel to `desk.yourdomain.com`. For extra protection put *Cloudflare Access* in front of it. If logins fail with "bad origin", start the hub with `--allow-origin https://desk.yourdomain.com`.
+* **Your own server / port forwarding**: run the hub behind Caddy (`reverse_proxy localhost:8765` gives automatic Let's Encrypt HTTPS), or give the hub a certificate directly with `hub.py run --cert fullchain.pem --key privkey.pem`. Behind a reverse proxy add `--trust-proxy` so the login rate limit sees real client IPs.
+</details>
+
+### 3. On the MacBook (agent)
+
+First, on the **Lenovo**, register the Mac and copy the token it prints:
+
+```powershell
+& "$env:LOCALAPPDATA\HomeDesk\venv\Scripts\python.exe" "$env:LOCALAPPDATA\HomeDesk\app\hub\hub.py" add-device "MacBook"
+```
+
+Then on the **Mac**, in Terminal, from this folder:
+
+```bash
+bash scripts/install-macos.sh
+```
+
+Enter the hub URL (for example `https://lenovo.tail1234.ts.net`) and the token. Then grant the two permissions macOS asks for:
+
+* **System Settings → Privacy & Security → Screen & System Audio Recording** → enable *python*.
+* **System Settings → Privacy & Security → Accessibility** → enable *python*.
+
+If *python* isn't listed, the installer prints the exact file to add with the **+** button. Afterwards, restart the agent:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
+```
+
+### 4. On your phone
+
+* **iPhone**: open the hub URL in **Safari** → Share → **Add to Home Screen**. HomeDesk then opens full-screen like a normal app.
+* **Android**: open the hub URL in **Chrome** → ⋮ → **Install app** / *Add to Home screen*.
+* Sign in with the password from step 1. Your computers appear with live previews. Tap one to control it, or tap **Control all** for split view.
+
+---
+
+## Everyday use
+
+| I want to… | Do this |
+|---|---|
+| Click / right-click | Tap / two-finger tap (or long press) |
+| Drag a window | Double-tap and hold, then move (trackpad mode), or switch to direct touch |
+| Scroll | Two-finger drag |
+| Zoom in on small text | Pinch. The **⛶** button resets to fit |
+| Type | ⌨ button (or three-finger tap). Use the ⌘ button for the special-keys bar |
+| Ctrl+C, ⌘+click, … | Tap **Ctrl** / **⌘** in the keys bar, then the key or click |
+| Work on both computers | Open both (or **Control all**). Tap a tab to switch, or ◫ for split view. In split view, tap a pane to make it active |
+| Copy from Mac to Windows | Clipboard sheet → *Get remote clipboard* on the Mac → switch to the Lenovo → *Paste on remote* |
+| Save mobile data | Settings → *Data saver* |
+| Control the Lenovo from the MacBook | Open the hub URL in a browser on the Mac. Mouse and keyboard pass straight through |
+
+## Managing devices
+
+Run on the hub computer (on Windows use the venv python shown above):
+
+```bash
+python hub.py add-device "Name"     # register a computer, prints its token
+python hub.py list-devices
+python hub.py remove-device ID      # revoke (it disconnects within seconds)
+python hub.py set-password
+python hub.py logout-all
+```
+
+Config and logs:
+* Hub config: `~/.homedesk/hub.json`. Agent config: `~/.homedesk/agent.json`.
+* Windows logs: `%LOCALAPPDATA%\HomeDesk\logs`. macOS logs: `~/Library/Logs/HomeDesk`.
+
+Run things by hand (useful for troubleshooting):
+
+```bash
+pip install -r hub/requirements.txt -r agent/requirements.txt
+python hub/hub.py init && python hub/hub.py run
+python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
+```
+
+**Linux hosts (X11)** work too: `pip install -r agent/requirements.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
+
+## Uninstall
+
+* **Windows**: delete the *HomeDesk Hub* and *HomeDesk Agent* tasks in Task Scheduler, then delete `%LOCALAPPDATA%\HomeDesk` and `%USERPROFILE%\.homedesk`.
+* **macOS**:
+  ```bash
+  launchctl bootout gui/$(id -u)/com.homedesk.agent
+  ```
+  ```bash
+  rm -rf ~/Library/LaunchAgents/com.homedesk.* ~/Library/Application\ Support/HomeDesk ~/.homedesk
+  ```
+
+## Limitations (honest list)
+
+* **Windows lock screen, UAC prompts and Ctrl+Alt+Del** run on Windows' "secure desktop", which a normal program can't see or control. While the Lenovo is locked you'll see a black screen. For a home machine, set *Settings → Accounts → Sign-in options → "If you've been away…" → Never* and don't press Win+L. Logging in after a reboot needs to happen at the machine, or you can enable Windows auto-login (`netplwiz`).
+* **Sleeping computers can't be reached.** A MacBook with its lid closed (not on external power and display) is asleep.
+* **Screen streaming uses JPEG patches, not a video codec.** It's excellent for normal desktop work. Full-screen video plays back choppily, and there's no audio.
+* Files go **phone → computer** only. Getting a file *from* a computer isn't built in yet.
+* The hub relays all traffic, so it uses the Lenovo's upload bandwidth when you view the Mac. That's typically 50–500 KB/s while things change and close to zero when idle.

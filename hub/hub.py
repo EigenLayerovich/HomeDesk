@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""
+HomeDesk hub: the rendezvous/relay server.
+
+Every computer you want to control runs the *agent*, which dials OUT to this
+hub over a WebSocket (so laptops behind hotel Wi-Fi / mobile hotspots need no
+port forwarding). Your phone or any browser opens the hub's web app, logs in,
+and the hub relays the screen stream and input events between them.
+
+Run it on the always-on machine (e.g. the home Lenovo) or a small VPS.
+
+    python hub.py init                     # set the web login password
+    python hub.py add-device "MacBook"     # prints a token for that agent
+    python hub.py run --port 8765          # start the hub
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import struct
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import WSMsgType, web
+
+VERSION = "1.0.0"
+log = logging.getLogger("hub")
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+DEFAULT_CONFIG = Path.home() / ".homedesk" / "hub.json"
+COOKIE = "hd_session"
+SESSION_DAYS = 30
+MAX_UPLOAD = 4 * 1024 ** 3  # 4 GiB
+
+# Binary message types (first byte) on the agent <-> hub socket.
+B_FRAME = 1   # agent -> hub -> viewer : screen update
+B_THUMB = 2   # agent -> hub           : dashboard thumbnail
+B_FILE = 3    # hub -> agent           : file upload chunk
+
+
+# --------------------------------------------------------------------------- #
+# Config / crypto helpers
+# --------------------------------------------------------------------------- #
+class Config:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict = {}
+        self.mtime = 0.0
+        if path.exists():
+            self.data = json.loads(path.read_text("utf-8"))
+            self.mtime = path.stat().st_mtime
+        self.data.setdefault("secret", secrets.token_hex(32))
+        self.data.setdefault("session_gen", 1)
+        self.data.setdefault("devices", {})
+        self.data.setdefault("allowed_origins", [])
+
+    def maybe_reload(self) -> None:
+        """Pick up devices added/removed with the CLI while the hub is running."""
+        try:
+            mtime = self.path.stat().st_mtime
+            if mtime != self.mtime:
+                fresh = json.loads(self.path.read_text("utf-8"))
+                self.mtime = mtime
+                for k in ("devices", "password_hash", "session_gen"):
+                    if k in fresh:
+                        self.data[k] = fresh[k]
+        except (OSError, ValueError) as e:
+            log.warning("Could not reload config: %s", e)
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2), "utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
+        self.mtime = self.path.stat().st_mtime
+
+    # -- password -------------------------------------------------------- #
+    def set_password(self, pw: str) -> None:
+        salt = secrets.token_bytes(16)
+        h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+        self.data["password_hash"] = f"scrypt${salt.hex()}${h.hex()}"
+
+    def check_password(self, pw: str) -> bool:
+        stored = self.data.get("password_hash", "")
+        try:
+            _, salt, want = stored.split("$")
+        except ValueError:
+            return False
+        h = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(h.hex(), want)
+
+    # -- sessions (stateless signed cookies, survive hub restarts) ------- #
+    def _sign(self, payload: str) -> str:
+        return hmac.new(bytes.fromhex(self.data["secret"]), payload.encode(), hashlib.sha256).hexdigest()
+
+    def make_session(self) -> str:
+        exp = int(time.time()) + SESSION_DAYS * 86400
+        payload = f"{exp}.{self.data['session_gen']}.{secrets.token_hex(8)}"
+        return f"{payload}.{self._sign(payload)}"
+
+    def check_session(self, token: str | None) -> bool:
+        if not token:
+            return False
+        try:
+            exp, gen, nonce, sig = token.split(".")
+        except ValueError:
+            return False
+        payload = f"{exp}.{gen}.{nonce}"
+        if not hmac.compare_digest(self._sign(payload), sig):
+            return False
+        return int(exp) > time.time() and int(gen) == self.data["session_gen"]
+
+    # -- devices ---------------------------------------------------------- #
+    def add_device(self, name: str) -> str:
+        dev_id = secrets.token_hex(4)
+        secret = secrets.token_urlsafe(32)
+        self.data["devices"][dev_id] = {
+            "name": name,
+            "token_hash": hashlib.sha256(secret.encode()).hexdigest(),
+            "created": int(time.time()),
+        }
+        return f"{dev_id}.{secret}"
+
+    def check_device(self, token: str) -> str | None:
+        try:
+            dev_id, secret = token.split(".", 1)
+        except (ValueError, AttributeError):
+            return None
+        dev = self.data["devices"].get(dev_id)
+        if not dev:
+            return None
+        if hmac.compare_digest(hashlib.sha256(secret.encode()).hexdigest(), dev["token_hash"]):
+            return dev_id
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Runtime state
+# --------------------------------------------------------------------------- #
+class Peer:
+    """A WebSocket with a serialized, bounded outgoing queue."""
+
+    def __init__(self, ws: web.WebSocketResponse, label: str, max_queue: int = 200):
+        self.ws = ws
+        self.label = label
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.max_queue = max_queue
+        self.task = asyncio.create_task(self._pump())
+
+    async def _pump(self):
+        try:
+            while True:
+                item = await self.queue.get()
+                if item is None:
+                    break
+                if isinstance(item, (bytes, bytearray, memoryview)):
+                    await self.ws.send_bytes(bytes(item))
+                else:
+                    await self.ws.send_str(item)
+        except (ConnectionError, RuntimeError, asyncio.CancelledError):
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("send loop for %s failed", self.label)
+
+    def send(self, item) -> None:
+        if self.ws.closed:
+            return
+        if self.queue.qsize() > self.max_queue:
+            log.warning("%s is not keeping up; disconnecting it", self.label)
+            asyncio.create_task(self.ws.close())
+            return
+        if isinstance(item, dict):
+            item = json.dumps(item, separators=(",", ":"))
+        self.queue.put_nowait(item)
+
+    async def close(self):
+        self.queue.put_nowait(None)
+        if not self.ws.closed:
+            await self.ws.close()
+
+
+class Device:
+    def __init__(self, dev_id: str):
+        self.id = dev_id
+        self.peer: Peer | None = None
+        self.info: dict = {}
+        self.viewers: dict[int, Peer] = {}
+        self.thumb: bytes | None = None
+        self.thumb_at = 0.0
+        self.thumb_req_at = 0.0
+        self.thumb_event = asyncio.Event()
+        self.uploads: dict[int, asyncio.Future] = {}
+        self.connected_at = 0.0
+        self.last_seen = 0.0
+
+    @property
+    def online(self) -> bool:
+        return self.peer is not None and not self.peer.ws.closed
+
+
+class Hub:
+    def __init__(self, cfg: Config, trust_proxy: bool):
+        self.cfg = cfg
+        self.trust_proxy = trust_proxy
+        self.devices: dict[str, Device] = {}
+        self.next_id = 1
+        self.login_fail: dict[str, tuple[int, float]] = {}
+
+    def device(self, dev_id: str) -> Device:
+        if dev_id not in self.devices:
+            self.devices[dev_id] = Device(dev_id)
+        return self.devices[dev_id]
+
+    def new_id(self) -> int:
+        self.next_id = (self.next_id + 1) % 0xFFFFFFFF or 1
+        return self.next_id
+
+    async def watch_config(self, app):
+        """Every few seconds: pick up CLI changes and disconnect revoked devices."""
+        async def loop():
+            while True:
+                await asyncio.sleep(5)
+                self.cfg.maybe_reload()
+                for dev_id, d in list(self.devices.items()):
+                    if dev_id not in self.cfg.data["devices"] and d.peer:
+                        log.info("Device %s was removed; disconnecting it", dev_id)
+                        await d.peer.ws.close()
+        task = asyncio.create_task(loop())
+        yield
+        task.cancel()
+
+    # -- request helpers --------------------------------------------------- #
+    def client_ip(self, req: web.Request) -> str:
+        if self.trust_proxy:
+            xff = req.headers.get("X-Forwarded-For")
+            if xff:
+                return xff.split(",")[0].strip()
+        return req.remote or "?"
+
+    def is_secure(self, req: web.Request) -> bool:
+        return req.secure or req.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def authed(self, req: web.Request) -> bool:
+        return self.cfg.check_session(req.cookies.get(COOKIE))
+
+    def origin_ok(self, req: web.Request) -> bool:
+        origin = req.headers.get("Origin")
+        if not origin:
+            return True  # non-browser client; cookie auth still required
+        o = urlsplit(origin).netloc.lower()
+        hosts = {req.host.lower()}
+        for h in ("X-Forwarded-Host", "X-Original-Host"):
+            if req.headers.get(h):
+                hosts.add(req.headers[h].split(",")[0].strip().lower())
+        allowed = {urlsplit(a).netloc.lower() or a.lower() for a in self.cfg.data["allowed_origins"]}
+        if o in hosts or o in allowed:
+            return True
+        log.warning("Rejected request from origin %s (host %s). Add it to allowed_origins "
+                    "in the hub config if this is legitimate.", origin, ", ".join(hosts))
+        return False
+
+    def require(self, req: web.Request, check_origin: bool = False) -> None:
+        if not self.authed(req):
+            raise web.HTTPUnauthorized(text="login required")
+        if check_origin and not self.origin_ok(req):
+            raise web.HTTPForbidden(text="bad origin")
+
+    # -- HTTP API -------------------------------------------------------- #
+    async def index(self, req: web.Request):
+        return web.FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    async def login(self, req: web.Request):
+        if not self.origin_ok(req):
+            raise web.HTTPForbidden(text="bad origin")
+        ip = self.client_ip(req)
+        fails, until = self.login_fail.get(ip, (0, 0.0))
+        if until > time.time():
+            return web.json_response({"ok": False, "error": f"Too many attempts. Try again in "
+                                      f"{int(until - time.time()) + 1}s."}, status=429)
+        try:
+            body = await req.json()
+            pw = str(body.get("password", ""))
+        except Exception:  # noqa: BLE001
+            raise web.HTTPBadRequest()
+        await asyncio.sleep(0.3)  # blunt brute force a little
+        if not self.cfg.check_password(pw):
+            fails += 1
+            lock = min(2 ** (fails - 4), 900) if fails >= 5 else 0
+            self.login_fail[ip] = (fails, time.time() + lock)
+            log.warning("Failed login from %s (%d)", ip, fails)
+            return web.json_response({"ok": False, "error": "Wrong password."}, status=401)
+        self.login_fail.pop(ip, None)
+        log.info("Login from %s", ip)
+        resp = web.json_response({"ok": True})
+        resp.set_cookie(COOKIE, self.cfg.make_session(), max_age=SESSION_DAYS * 86400,
+                        httponly=True, samesite="Strict", secure=self.is_secure(req), path="/")
+        return resp
+
+    async def logout(self, req: web.Request):
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(COOKIE, path="/")
+        return resp
+
+    async def me(self, req: web.Request):
+        return web.json_response({"authed": self.authed(req), "version": VERSION})
+
+    def device_json(self, dev_id: str, meta: dict) -> dict:
+        d = self.devices.get(dev_id)
+        online = bool(d and d.online)
+        info = d.info if d else {}
+        return {
+            "id": dev_id,
+            "name": meta["name"],
+            "online": online,
+            "os": info.get("os", ""),
+            "hostname": info.get("hostname", ""),
+            "monitors": info.get("monitors", []),
+            "since": d.connected_at if online else None,
+            "last_seen": d.last_seen if d else None,
+            "viewers": len(d.viewers) if d else 0,
+            "has_thumb": bool(d and d.thumb),
+        }
+
+    async def list_devices(self, req: web.Request):
+        self.require(req)
+        self.cfg.maybe_reload()
+        devs = [self.device_json(i, m) for i, m in self.cfg.data["devices"].items()]
+        devs.sort(key=lambda x: (not x["online"], x["name"].lower()))
+        return web.json_response({"devices": devs})
+
+    async def thumb(self, req: web.Request):
+        self.require(req)
+        d = self.devices.get(req.match_info["id"])
+        if not d:
+            raise web.HTTPNotFound()
+        now = time.time()
+        if d.online and now - d.thumb_at > 4 and now - d.thumb_req_at > 3:
+            d.thumb_req_at = now
+            d.thumb_event.clear()
+            d.peer.send({"type": "thumb"})
+            if d.thumb is None:
+                try:
+                    await asyncio.wait_for(d.thumb_event.wait(), 4)
+                except asyncio.TimeoutError:
+                    pass
+        if d.thumb is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=d.thumb, content_type="image/jpeg",
+                            headers={"Cache-Control": "no-store"})
+
+    async def upload(self, req: web.Request):
+        self.require(req, check_origin=True)
+        d = self.devices.get(req.match_info["id"])
+        if not d or not d.online:
+            return web.json_response({"ok": False, "error": "Device is offline."}, status=409)
+        name = req.query.get("name", "upload.bin")[:200]
+        size = req.content_length or 0
+        if size > MAX_UPLOAD:
+            return web.json_response({"ok": False, "error": "File too large."}, status=413)
+        tid = self.new_id()
+        fut = asyncio.get_running_loop().create_future()
+        d.uploads[tid] = fut
+        peer = d.peer
+        try:
+            peer.send({"type": "file_start", "tid": tid, "name": name, "size": size})
+            sent = 0
+            prefix = struct.pack(">BI", B_FILE, tid)
+            async for chunk in req.content.iter_chunked(256 * 1024):
+                sent += len(chunk)
+                if sent > MAX_UPLOAD or peer.ws.closed:
+                    raise ConnectionError("aborted")
+                peer.send(prefix + chunk)
+                while peer.queue.qsize() > 32:  # don't buffer the whole file in RAM
+                    await asyncio.sleep(0.02)
+                    if peer.ws.closed:
+                        raise ConnectionError("device disconnected")
+            peer.send({"type": "file_end", "tid": tid})
+            result = await asyncio.wait_for(fut, 120)
+            return web.json_response(result)
+        except (ConnectionError, asyncio.TimeoutError) as e:
+            return web.json_response({"ok": False, "error": f"Upload failed: {e or 'timeout'}"}, status=502)
+        finally:
+            d.uploads.pop(tid, None)
+
+    # -- agent socket ------------------------------------------------------ #
+    async def ws_agent(self, req: web.Request):
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024 * 1024)
+        await ws.prepare(req)
+        try:
+            msg = await asyncio.wait_for(ws.receive(), 10)
+            hello = json.loads(msg.data) if msg.type == WSMsgType.TEXT else {}
+        except Exception:  # noqa: BLE001
+            hello = {}
+        self.cfg.maybe_reload()
+        dev_id = self.cfg.check_device(hello.get("token", ""))
+        if hello.get("type") != "hello" or not dev_id:
+            log.warning("Rejected agent from %s (bad token)", self.client_ip(req))
+            await ws.send_json({"type": "denied", "error": "invalid device token"})
+            await ws.close()
+            return ws
+
+        d = self.device(dev_id)
+        if d.peer is not None:
+            log.info("Device %s reconnected; dropping old connection", dev_id)
+            old = d.peer
+            d.peer = None
+            await self._drop_viewers(d)
+            await old.close()
+
+        peer = Peer(ws, f"agent {dev_id}", max_queue=400)
+        d.peer = peer
+        d.info = {k: hello.get(k) for k in ("os", "hostname", "monitors", "version")}
+        d.connected_at = d.last_seen = time.time()
+        name = self.cfg.data["devices"][dev_id]["name"]
+        log.info("Device online: %s (%s, %s) from %s", name, d.info.get("hostname"),
+                 d.info.get("os"), self.client_ip(req))
+        peer.send({"type": "welcome", "name": name, "hub_version": VERSION})
+
+        try:
+            async for msg in ws:
+                d.last_seen = time.time()
+                if msg.type == WSMsgType.BINARY:
+                    self._agent_binary(d, msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    self._agent_text(d, msg.data)
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            if d.peer is peer:
+                d.peer = None
+                log.info("Device offline: %s", name)
+                await self._drop_viewers(d)
+                for fut in d.uploads.values():
+                    if not fut.done():
+                        fut.set_result({"ok": False, "error": "Device disconnected."})
+            await peer.close()
+        return ws
+
+    async def _drop_viewers(self, d: Device):
+        for v in list(d.viewers.values()):
+            v.send({"t": "offline"})
+            await v.close()
+        d.viewers.clear()
+
+    def _agent_binary(self, d: Device, data: bytes):
+        if len(data) < 5:
+            return
+        kind, vid = struct.unpack_from(">BI", data)
+        if kind == B_FRAME:
+            v = d.viewers.get(vid)
+            if v:
+                v.send(data[:1] + data[5:])
+        elif kind == B_THUMB:
+            d.thumb = bytes(data[5:])
+            d.thumb_at = time.time()
+            d.thumb_event.set()
+
+    def _agent_text(self, d: Device, raw: str):
+        try:
+            m = json.loads(raw)
+        except ValueError:
+            return
+        t = m.get("type")
+        if t == "to_viewer":
+            v = d.viewers.get(m.get("vid"))
+            if v:
+                v.send(m.get("msg", {}))
+        elif t == "info":
+            d.info.update({k: m[k] for k in ("monitors",) if k in m})
+            for v in d.viewers.values():
+                v.send({"t": "monitors", "monitors": d.info.get("monitors", [])})
+        elif t in ("file_done", "file_error"):
+            fut = d.uploads.get(m.get("tid"))
+            if fut and not fut.done():
+                fut.set_result({"ok": t == "file_done", "path": m.get("path"), "error": m.get("error")})
+
+    # -- viewer socket ----------------------------------------------------- #
+    async def ws_view(self, req: web.Request):
+        self.require(req, check_origin=True)
+        dev_id = req.match_info["id"]
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024 * 1024)
+        await ws.prepare(req)
+        d = self.devices.get(dev_id)
+        if dev_id not in self.cfg.data["devices"] or not d or not d.online:
+            await ws.send_json({"t": "offline"})
+            await ws.close()
+            return ws
+
+        vid = self.new_id()
+        viewer = Peer(ws, f"viewer {vid}", max_queue=120)
+        d.viewers[vid] = viewer
+        agent = d.peer
+        log.info("Viewer %d connected to %s from %s", vid, dev_id, self.client_ip(req))
+        viewer.send({"t": "hello", "device": self.device_json(dev_id, self.cfg.data["devices"][dev_id])})
+        agent.send({"type": "viewer_join", "vid": vid})
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        obj = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and agent is d.peer:
+                        agent.send({"type": "in", "vid": vid, "msg": obj})
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            if d.viewers.get(vid) is viewer:
+                del d.viewers[vid]
+                if d.peer is agent and agent is not None:
+                    agent.send({"type": "viewer_leave", "vid": vid})
+            await viewer.close()
+            log.info("Viewer %d disconnected", vid)
+        return ws
+
+
+@web.middleware
+async def security_headers(request: web.Request, handler):
+    resp = await handler(request)
+    if isinstance(resp, web.StreamResponse) and not isinstance(resp, web.WebSocketResponse):
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; "
+            "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+    return resp
+
+
+def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
+    hub = Hub(cfg, trust_proxy)
+    app = web.Application(middlewares=[security_headers], client_max_size=MAX_UPLOAD)
+    app["hub"] = hub
+    app.cleanup_ctx.append(hub.watch_config)
+    app.router.add_get("/", hub.index)
+    app.router.add_get("/api/me", hub.me)
+    app.router.add_post("/api/login", hub.login)
+    app.router.add_post("/api/logout", hub.logout)
+    app.router.add_get("/api/devices", hub.list_devices)
+    app.router.add_get("/api/devices/{id}/thumb", hub.thumb)
+    app.router.add_post("/api/devices/{id}/upload", hub.upload)
+    app.router.add_get("/ws/agent", hub.ws_agent)
+    app.router.add_get("/ws/view/{id}", hub.ws_view)
+
+    async def static(req: web.Request):
+        rel = req.match_info["path"]
+        p = (WEB_DIR / rel).resolve()
+        if WEB_DIR.resolve() not in p.parents or not p.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(p, headers={"Cache-Control": "no-cache"})
+
+    app.router.add_get("/{path:.+}", static)
+    return app
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def setup_logging(verbose: bool, path: str | None) -> None:
+    handlers = None
+    if path:
+        from logging.handlers import RotatingFileHandler
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        handlers = [RotatingFileHandler(path, maxBytes=2_000_000, backupCount=2, encoding="utf-8")]
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+
+def ask_password() -> str:
+    while True:
+        pw = getpass.getpass("New web login password (min 10 chars): ")
+        if len(pw) < 10:
+            print("Too short. Use a long passphrase - this protects full control of your computers.")
+            continue
+        if pw != getpass.getpass("Repeat: "):
+            print("Passwords don't match.")
+            continue
+        return pw
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="HomeDesk hub")
+    ap.add_argument("--config", type=Path, default=Path(os.environ.get("HOMEDESK_HUB_CONFIG", DEFAULT_CONFIG)))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init", help="create config and set the login password")
+    sub.add_parser("set-password", help="change the login password")
+    sub.add_parser("logout-all", help="invalidate every logged-in browser")
+    a = sub.add_parser("add-device", help="register a computer, prints its agent token")
+    a.add_argument("name")
+    r = sub.add_parser("remove-device", help="revoke a computer's token")
+    r.add_argument("id")
+    sub.add_parser("list-devices")
+    run = sub.add_parser("run", help="start the hub server")
+    run.add_argument("--host", default="0.0.0.0")
+    run.add_argument("--port", type=int, default=8765)
+    run.add_argument("--cert", help="TLS certificate (PEM) to serve HTTPS directly")
+    run.add_argument("--key", help="TLS private key (PEM)")
+    run.add_argument("--trust-proxy", action="store_true",
+                     help="trust X-Forwarded-For (only when behind your own reverse proxy)")
+    run.add_argument("--allow-origin", action="append", default=[],
+                     help="extra browser origin allowed to log in, e.g. https://desk.example.com")
+    run.add_argument("--log", help="write the log to this file instead of the console")
+    run.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    cfg = Config(args.config)
+    if args.cmd in ("init", "set-password"):
+        if args.cmd == "init" and cfg.data.get("password_hash"):
+            print(f"Already initialised ({cfg.path}). Use set-password to change it.")
+            return
+        cfg.set_password(os.environ.get("HOMEDESK_PASSWORD") or ask_password())
+        cfg.data["session_gen"] += 1
+        cfg.save()
+        print(f"Saved {cfg.path}")
+    elif args.cmd == "logout-all":
+        cfg.data["session_gen"] += 1
+        cfg.save()
+        print("All browser sessions invalidated.")
+    elif args.cmd == "add-device":
+        token = cfg.add_device(args.name)
+        cfg.save()
+        print(f"Registered '{args.name}'. Agent token (shown once, keep it secret):\n\n  {token}\n")
+    elif args.cmd == "remove-device":
+        if cfg.data["devices"].pop(args.id, None):
+            cfg.save()
+            print("Removed. If it is online, the hub disconnects it within a few seconds.")
+        else:
+            print("No such device.")
+    elif args.cmd == "list-devices":
+        for i, d in cfg.data["devices"].items():
+            print(f"{i}  {d['name']}")
+    elif args.cmd == "run":
+        if not cfg.data.get("password_hash"):
+            sys.exit("Run 'python hub.py init' first to set a password.")
+        cfg.save()  # persist generated secret
+        setup_logging(args.verbose, args.log)
+        cfg.data["allowed_origins"] = sorted(set(cfg.data["allowed_origins"]) | set(args.allow_origin))
+        logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+        ssl_ctx = None
+        if args.cert:
+            import ssl
+            ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            ssl_ctx.load_cert_chain(args.cert, args.key)
+        log.info("HomeDesk hub %s on %s://%s:%d (%d devices registered)", VERSION,
+                 "https" if ssl_ctx else "http", args.host, args.port, len(cfg.data["devices"]))
+        web.run_app(make_app(cfg, args.trust_proxy), host=args.host, port=args.port,
+                    ssl_context=ssl_ctx, print=None)
+
+
+if __name__ == "__main__":
+    main()
