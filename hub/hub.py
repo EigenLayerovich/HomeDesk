@@ -47,6 +47,7 @@ B_FRAME = 1   # agent -> hub -> viewer : screen update
 B_THUMB = 2   # agent -> hub           : dashboard thumbnail
 B_FILE = 3    # hub -> agent           : file upload chunk
 B_DOWN = 4    # agent -> hub           : file download chunk
+B_AUDIO = 5   # agent -> hub -> viewer : audio packet (Opus or PCM)
 
 
 # --------------------------------------------------------------------------- #
@@ -537,6 +538,10 @@ class Hub:
         if kind == B_FRAME:
             v = d.viewers.get(vid)
             if v:
+                v.send(data[:1] + data[5:])
+        elif kind == B_AUDIO:
+            v = d.viewers.get(vid)
+            if v and v.queue.qsize() < 40:   # late audio is useless: drop instead of queueing
                 v.send(data[:1] + data[5:])
         elif kind == B_DOWN:
             dl = d.downloads.get(vid)

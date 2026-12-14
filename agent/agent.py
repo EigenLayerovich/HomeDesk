@@ -56,7 +56,10 @@ import mss  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
-B_FRAME, B_THUMB, B_FILE, B_DOWN = 1, 2, 3, 4
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audio  # noqa: E402
+
+B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO = 1, 2, 3, 4, 5
 DOWN_CHUNK = 256 * 1024   # file download chunk size
 DOWN_WINDOW = 16          # chunks in flight before waiting for the hub (4 MiB)
 MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
@@ -571,6 +574,7 @@ class Viewer:
         self.last_sent = 0.0
         self.refined = True
         self.last_cursor = None
+        self.closed = False
         self.task = asyncio.create_task(self.run())
 
     def send(self, msg: dict):
@@ -703,12 +707,29 @@ class Viewer:
         elif t == "release":
             if inp:
                 inp.submit(inp.release_all)
+        elif t == "audio":
+            asyncio.create_task(self._audio(bool(m.get("on")), str(m.get("codec", "opus")), int(m.get("kbps", 64))))
         elif t == "ls":
             asyncio.create_task(self._ls(str(m.get("path") or ""), bool(m.get("hidden")), m.get("req")))
         elif t == "clip_get":
             asyncio.create_task(self._clip_get())
         elif t == "clip_set":
             asyncio.create_task(self._clip_set(str(m.get("text", ""))[:1_000_000], bool(m.get("paste"))))
+
+    async def _audio(self, on: bool, codec: str, kbps: int):
+        hub = self.agent.audio
+        loop = asyncio.get_running_loop()
+        if not on:
+            await loop.run_in_executor(None, hub.unsubscribe, self.vid)
+            self.send({"t": "audio", "state": "off"})
+            return
+        err = await loop.run_in_executor(None, hub.subscribe, self.vid, codec, kbps * 1000)
+        if self.closed:
+            await loop.run_in_executor(None, hub.unsubscribe, self.vid)
+        elif err:
+            self.send({"t": "audio", "state": "error", "msg": err})
+        else:
+            self.send({"t": "audio", "state": "on", "backend": hub.backend_name, "codec": codec})
 
     async def _ls(self, path: str, hidden: bool, req):
         try:
@@ -736,7 +757,9 @@ class Viewer:
             self.send({"t": "toast", "msg": f"Couldn't set clipboard: {e}"})
 
     def close(self):
+        self.closed = True
         self.task.cancel()
+        self.agent.loop.run_in_executor(None, self.agent.audio.unsubscribe, self.vid)
 
 
 # --------------------------------------------------------------------------- #
@@ -755,6 +778,7 @@ class Agent:
         self.queue: asyncio.Queue = asyncio.Queue()
         self.files: dict[int, tuple] = {}
         self.downloads: dict[int, Download] = {}
+        self.audio = audio.AudioHub(self._emit_audio, self._audio_error)
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # outgoing ---------------------------------------------------------- #
@@ -771,6 +795,19 @@ class Agent:
                 await ws.send_bytes(item)
             else:
                 await ws.send_str(item)
+
+    def _emit_audio(self, vid: int, payload: bytes):
+        """Capture thread -> event loop. Audio is dropped rather than queued when the link is backed up."""
+        def send():
+            if vid in self.viewers and self.queue.qsize() < 60:
+                self.send_bytes(struct.pack(">BI", B_AUDIO, vid) + payload)
+        self.loop.call_soon_threadsafe(send)
+
+    def _audio_error(self, msg: str):
+        def send():
+            for v in self.viewers.values():
+                v.send({"t": "toast", "msg": msg})
+        self.loop.call_soon_threadsafe(send)
 
     def monitors_changed(self):
         log.info("Displays changed: %s", self.screen.monitors)
@@ -858,8 +895,9 @@ class Agent:
         elif t == "viewer_join":
             log.info("Viewer %s connected", m["vid"])
             self.viewers[m["vid"]] = Viewer(self, m["vid"])
+            ok, why = audio.probe()
             self.viewers[m["vid"]].send({"t": "state", "mon": self.viewers[m["vid"]].mon,
-                                         "platform": sys.platform})
+                                         "platform": sys.platform, "audio": {"ok": ok, "why": why}})
         elif t == "viewer_leave":
             v = self.viewers.pop(m["vid"], None)
             if v:

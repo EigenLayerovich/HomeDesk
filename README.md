@@ -33,6 +33,7 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 * **Keyboard**: the phone keyboard works with autocorrect and predictive text. A special-keys bar has Esc, Tab, arrows, F1–F12, sticky Ctrl/Alt/Shift/⌘-or-Win (tap = once, double-tap = locked) and shortcuts (Copy, Paste, Alt+Tab or ⌘Tab, Spotlight, Task Manager, Lock…). The bar matches the remote system (Mac or Windows).
 * **Desktop browsers**: real mouse, wheel and keyboard pass-through. An option swaps ⌘ and Ctrl when you drive Windows from a Mac keyboard.
 * **Multiple devices**: a dashboard with live thumbnails, *Control all*, tabs, and a 2–4 pane split view. Devices you aren't looking at are paused, so they use no data.
+* **Sound from the computer**: tap the speaker button to hear the computer you're controlling on your phone (Opus, 32–128 kbit/s depending on the quality preset, so about 15–60 MB per hour). With several computers open, only the one you're looking at plays, and switching tabs or panes switches the sound with it. Playback starts after about 80 ms of buffered audio and drops old audio if the delay grows past about 350 ms, so it stays close to real time. On iPhone it plays even when the silent switch is on (recent iOS versions).
 * **Clipboard**: send text and paste it on the remote, type it out, or fetch the remote clipboard. This also lets you copy from the Mac and paste on the Lenovo.
 * **Files in both directions**
   * *Get from computer*: browse folders (shortcuts for Home, Desktop, Documents, Downloads and drives) and tap a file to download it to your phone. A whole folder can be downloaded as a `.zip` that is built on the fly. On iPhone, the **⇪** button opens the share sheet, so you can *Save to Files*, AirDrop it or open it in an app. Large files stream with flow control, so even multi-GB downloads don't fill up memory on the hub.
@@ -112,7 +113,7 @@ Enter the hub URL (for example `https://lenovo.tail1234.ts.net`) and the token. 
 * **System Settings → Privacy & Security → Screen & System Audio Recording** → enable *python*.
 * **System Settings → Privacy & Security → Accessibility** → enable *python*.
 
-If *python* isn't listed, the installer prints the exact file to add with the **+** button. Afterwards, restart the agent:
+If *python* isn't listed, the installer prints the exact file to add with the **+** button. Sound streaming uses the same Screen Recording permission (macOS 13 or newer). On older macOS you can install the free [BlackHole](https://existential.audio/blackhole/) virtual audio device and send the Mac's output to it; the agent picks it up automatically. Afterwards, restart the agent:
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
@@ -140,6 +141,7 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Get a file from a computer | Files button → *Get from computer* → open the folder → tap the file. On iPhone, ⇪ → *Save to Files* |
 | Grab a whole folder | Open it in *Get from computer* → **⬇ Folder .zip** |
 | Copy from Mac to Windows | Clipboard sheet → *Get remote clipboard* on the Mac → switch to the Lenovo → *Paste on remote* |
+| Hear the computer | Tap the 🔈 speaker button in the toolbar (tap again to mute) |
 | Save mobile data | Settings → *Data saver* |
 | Control the Lenovo from the MacBook | Open the hub URL in a browser on the Mac. Mouse and keyboard pass straight through |
 
@@ -167,7 +169,7 @@ python hub/hub.py init && python hub/hub.py run
 python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
 ```
 
-**Linux hosts (X11)** work too: `pip install -r agent/requirements.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
+**Linux hosts (X11)** work too (sound via PulseAudio/PipeWire): `pip install -r agent/requirements.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
 
 ## Uninstall
 
@@ -184,6 +186,7 @@ python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
 
 * **Windows lock screen, UAC prompts and Ctrl+Alt+Del** run on Windows' "secure desktop", which a normal program can't see or control. While the Lenovo is locked you'll see a black screen. For a home machine, set *Settings → Accounts → Sign-in options → "If you've been away…" → Never* and don't press Win+L. Logging in after a reboot needs to happen at the machine, or you can enable Windows auto-login (`netplwiz`).
 * **Sleeping computers can't be reached.** A MacBook with its lid closed (not on external power and display) is asleep.
-* **Screen streaming uses JPEG patches, not a video codec.** It's excellent for normal desktop work. Full-screen video plays back choppily, and there's no audio.
+* **Screen streaming uses JPEG patches, not a video codec.** It's excellent for normal desktop work, but full-screen video plays back choppily. Sound is streamed separately and stays smooth.
+* **Sound goes one way** (computer → phone). There's no microphone from the phone to the computer.
 * The **⇪ share button** loads the file into the phone's memory first, so it's offered for files up to 200 MB. Larger files use a normal download.
 * The hub relays all traffic, so it uses the Lenovo's upload bandwidth when you view the Mac. That's typically 50–500 KB/s while things change and close to zero when idle.

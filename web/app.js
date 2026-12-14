@@ -15,6 +15,8 @@ const ICONS = {
   fit: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   clipboard: svg('<rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 3h6v3H9z"/>'),
   file: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9.5 13.5 12 16l2.5-2.5"/>'),
+  audioOn: svg('<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>'),
+  audioOff: svg('<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9.5l5 5M22 9.5l-5 5"/>'),
   settings: svg('<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'),
 };
 const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 22 22"><path d="M3 1.5v16.2l4.3-4.1 3 6.9 2.7-1.2-3-6.8h6z" fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>';
@@ -137,10 +139,15 @@ class Session {
       this.send({ t: 'cfg', preset: prefs.quality });
       if (this.mon) this.send({ t: 'mon', i: this.mon });
       if (this.paused) this.send({ t: 'pause' });
+      if (this.audioWanted) this.send(AudioOut.request(true));
     };
     ws.onmessage = (e) => {
       if (typeof e.data === 'string') this.onMessage(JSON.parse(e.data));
-      else if (new Uint8Array(e.data, 0, 1)[0] === 1) this.onFrame(e.data);
+      else {
+        const kind = new Uint8Array(e.data, 0, 1)[0];
+        if (kind === 1) this.onFrame(e.data);
+        else if (kind === 5) AudioOut.feed(this, e.data);
+      }
     };
     ws.onclose = () => {
       if (this.ws !== ws || this.closed) return;
@@ -171,6 +178,7 @@ class Session {
         break;
       case 'state':
         if (m.mon) this.mon = m.mon;
+        if (m.audio) this.audioInfo = m.audio;
         if (m.platform) this.platform = m.platform === 'darwin' ? 'mac' : m.platform.startsWith('win') ? 'win' : 'linux';
         if (openSheetId === 'sheet-settings' && App.activeSession() === this) renderSettings();
         break;
@@ -188,6 +196,14 @@ class Session {
         break;
       case 'toast':
         toast(`${this.dev.name}: ${m.msg}`);
+        break;
+      case 'audio':
+        if (m.state === 'error') {
+          toast(`${this.dev.name}: no audio. ${m.msg}`, 5000);
+          if (App.activeSession() === this) { AudioOut.on = false; updateToolbar(); App.syncAudio(); }
+        } else if (m.state === 'on' && App.activeSession() === this) {
+          toast(`Sound on · ${this.dev.name}`);
+        }
         break;
       case 'ls':
         if (m.req === Files.req) Files.render(this, m);
@@ -677,6 +693,9 @@ function updateToolbar() {
   const tb = $('#toolbar');
   tb.querySelector('[data-act=mode]').innerHTML = ICONS[prefs.mode === 'direct' ? 'direct' : 'trackpad'];
   tb.querySelector('[data-act=keyboard]').classList.toggle('on', document.activeElement === kbd);
+  const ab = tb.querySelector('[data-act=audio]');
+  ab.innerHTML = ICONS[AudioOut.on ? 'audioOn' : 'audioOff'];
+  ab.classList.toggle('on', AudioOut.on);
   tb.querySelector('[data-act=keys]').classList.toggle('on', !$('#keybar').hidden);
   $('#topbar [data-act=layout]').classList.toggle('on', App.layout === 'grid');
 }
@@ -713,7 +732,10 @@ function setupChrome() {
   $('#seg-quality').addEventListener('click', (e) => {
     const v = e.target.dataset.v; if (!v) return;
     prefs.quality = v; savePrefs();
-    for (const s of App.sessions.values()) s.send({ t: 'cfg', preset: v });
+    for (const s of App.sessions.values()) {
+      s.send({ t: 'cfg', preset: v });
+      if (s.audioWanted) s.send(AudioOut.request(true));
+    }
     renderSettings();
   });
   $('#seg-mode').addEventListener('click', (e) => {
@@ -785,6 +807,7 @@ function onAction(act) {
       toast(prefs.mode === 'trackpad' ? 'Trackpad mode: drag to move the pointer, tap to click' : 'Direct touch: tap where you want to click');
       break;
     case 'fit': if (s) s.resetZoom(); break;
+    case 'audio': AudioOut.toggle(); break;
     case 'clipboard': openSheet('sheet-clipboard'); break;
     case 'file':
       if (s) Files.open(s);
@@ -792,6 +815,108 @@ function onAction(act) {
     case 'settings': renderSettings(); openSheet('sheet-settings'); break;
   }
 }
+
+// --------------------------------------------------------------------------- Audio (computer -> phone)
+const AUDIO_KBPS = { low: 32, balanced: 64, high: 128 };
+const AudioOut = {
+  on: false,
+  ctx: null,
+  node: null,
+  ready: null,
+  decoder: null,
+  codec: 'opus',
+  session: null,
+  ts: 0,
+  request(on) { return { t: 'audio', on, codec: this.codec, kbps: AUDIO_KBPS[prefs.quality] || 64 }; },
+
+  // Must run inside a tap/click: browsers only allow sound to start from a user gesture.
+  async toggle() {
+    if (this.on) { this.on = false; updateToolbar(); App.syncAudio(); toast('Sound off'); return; }
+    const s = App.activeSession();
+    if (s && s.audioInfo && !s.audioInfo.ok) { toast(`${s.dev.name}: ${s.audioInfo.why}`, 5000); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !window.AudioWorkletNode) { toast('This browser cannot play streamed audio'); return; }
+    if (!this.ctx) {
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) { /* iOS: ignore mute switch */ }
+      this.ctx = new AC({ latencyHint: 'interactive' });
+      this.ready = this.ctx.audioWorklet.addModule('audio-worklet.js').then(() => {
+        this.node = new AudioWorkletNode(this.ctx, 'hd-player', { numberOfInputs: 0, outputChannelCount: [2] });
+        this.node.connect(this.ctx.destination);
+      });
+    }
+    this.ctx.resume();
+    try {
+      await this.ready;
+      this.codec = await this.pickCodec();
+    } catch (err) {
+      toast(`Audio unavailable: ${err.message || err}`);
+      return;
+    }
+    this.on = true;
+    updateToolbar();
+    App.syncAudio();
+  },
+  async pickCodec() {
+    if (!window.AudioDecoder) return 'pcm';
+    try {
+      const r = await AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+      return r.supported ? 'opus' : 'pcm';
+    } catch (_) { return 'pcm'; }
+  },
+  // Called when the session whose sound we play changes (or sound is switched off).
+  switchTo(s) {
+    this.session = s;
+    if (this.node) this.node.port.postMessage({ flush: true });
+    if (this.decoder && this.decoder.state !== 'closed') { try { this.decoder.close(); } catch (_) { /* ignore */ } }
+    this.decoder = null;
+    this.ts = 0;
+  },
+  makeDecoder() {
+    this.decoder = new AudioDecoder({
+      output: (ad) => this.playAudioData(ad),
+      error: (e) => { console.warn('audio decoder', e); this.decoder = null; },
+    });
+    this.decoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+  },
+  playAudioData(ad) {
+    const n = ad.numberOfFrames, ch = ad.numberOfChannels;
+    const l = new Float32Array(n), r = new Float32Array(n);
+    try {
+      ad.copyTo(l, { planeIndex: 0, format: 'f32-planar' });
+      ad.copyTo(r, { planeIndex: ch > 1 ? 1 : 0, format: 'f32-planar' });
+    } catch (_) {
+      // Browser can't convert: read its native interleaved float layout instead.
+      const all = new Float32Array(n * ch);
+      ad.copyTo(all, { planeIndex: 0 });
+      for (let i = 0; i < n; i++) { l[i] = all[i * ch]; r[i] = all[i * ch + (ch > 1 ? 1 : 0)]; }
+    }
+    const rate = ad.sampleRate;
+    ad.close();
+    this.post(l, r, rate);
+  },
+  post(l, r, rate) {
+    if (this.node) this.node.port.postMessage({ l, r, rate }, [l.buffer, r.buffer]);
+  },
+  feed(s, buf) {
+    if (!this.on || s !== this.session || !this.node) return;
+    const payload = buf.slice(1);
+    if (this.codec === 'opus') {
+      if (!this.decoder || this.decoder.state === 'closed') this.makeDecoder();
+      if (this.decoder.decodeQueueSize > 25) return;  // decoder is behind: skip rather than lag
+      this.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.ts, data: payload }));
+      this.ts += 20000;
+    } else {
+      const pcm = new Int16Array(payload), n = pcm.length >> 1;
+      const l = new Float32Array(n), r = new Float32Array(n);
+      for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }
+      this.post(l, r, 24000);
+    }
+  },
+};
+// iOS may suspend audio when the app goes to the background; resume on the next touch.
+document.addEventListener('pointerdown', () => {
+  if (AudioOut.on && AudioOut.ctx && AudioOut.ctx.state !== 'running') AudioOut.ctx.resume();
+}, true);
 
 // --------------------------------------------------------------------------- Files (browse + download)
 const CAN_SHARE_FILES = (() => {
@@ -980,6 +1105,7 @@ const App = {
   closeSession(id) {
     const s = this.sessions.get(id);
     if (!s) return;
+    if (AudioOut.session === s) AudioOut.switchTo(null);
     s.close();
     this.sessions.delete(id);
     this.order = this.order.filter(x => x !== id);
@@ -989,7 +1115,7 @@ const App = {
   setActive(id) {
     this.activeId = id;
     if (this.layout === 'single') this.render();
-    else { this.renderPanesState(); this.renderTabs(); renderKeybar(); }
+    else { this.renderPanesState(); this.renderTabs(); renderKeybar(); this.syncAudio(); }
   },
   setLayout(l) {
     this.layout = this.sessions.size > 1 ? l : 'single';
@@ -1016,7 +1142,18 @@ const App = {
     this.renderTabs();
     renderKeybar();
     updateToolbar();
+    this.syncAudio();
     requestAnimationFrame(() => vis.forEach(id => this.sessions.get(id).layout()));
+  },
+  // Only the active computer's sound plays; the others are asked to stop sending it.
+  syncAudio() {
+    const want = AudioOut.on && !$('#session').hidden && document.visibilityState === 'visible'
+      ? this.activeSession() : null;
+    for (const s of this.sessions.values()) {
+      const w = s === want;
+      if (w !== !!s.audioWanted) { s.audioWanted = w; s.send(AudioOut.request(w)); }
+    }
+    if (AudioOut.session !== want) AudioOut.switchTo(want);
   },
   renderPanesState() {
     for (const [id, s] of this.sessions) s.pane.classList.toggle('active', id === this.activeId);
