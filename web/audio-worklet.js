@@ -53,3 +53,39 @@ class HDPlayer extends AudioWorkletProcessor {
   }
 }
 registerProcessor('hd-player', HDPlayer);
+
+// Microphone capture: resamples the input to `rate` (48 kHz for Opus, 16 kHz for PCM)
+// and posts mono Float32Array chunks of 20 ms to the main thread.
+class HDMic extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.rate = options.processorOptions.rate;
+    this.ratio = sampleRate / this.rate;     // input samples per output sample
+    this.pos = 0;                            // read position in the current block (-1 = last sample of previous block)
+    this.prev = 0;
+    this.frame = Math.round(this.rate * 0.02);
+    this.buf = new Float32Array(this.frame);
+    this.n = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0];
+    if (!ch || !ch.length) return true;
+    const x = ch[0], len = x.length;
+    while (this.pos <= len - 1) {
+      const i0 = Math.floor(this.pos), f = this.pos - i0;
+      const a = i0 < 0 ? this.prev : x[i0];
+      const b = i0 + 1 < len ? x[i0 + 1] : a;
+      this.buf[this.n++] = a + (b - a) * f;
+      if (this.n === this.frame) {
+        this.port.postMessage(this.buf, [this.buf.buffer]);
+        this.buf = new Float32Array(this.frame);
+        this.n = 0;
+      }
+      this.pos += this.ratio;
+    }
+    this.pos -= len;
+    this.prev = x[len - 1];
+    return true;
+  }
+}
+registerProcessor('hd-mic', HDMic);

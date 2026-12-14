@@ -17,6 +17,8 @@ const ICONS = {
   file: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9.5 13.5 12 16l2.5-2.5"/>'),
   audioOn: svg('<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>'),
   audioOff: svg('<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9.5l5 5M22 9.5l-5 5"/>'),
+  micOn: svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>'),
+  micOff: svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 4l16 16"/>'),
   settings: svg('<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'),
 };
 const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 22 22"><path d="M3 1.5v16.2l4.3-4.1 3 6.9 2.7-1.2-3-6.8h6z" fill="#fff" stroke="#000" stroke-width="1.2" stroke-linejoin="round"/></svg>';
@@ -140,6 +142,7 @@ class Session {
       if (this.mon) this.send({ t: 'mon', i: this.mon });
       if (this.paused) this.send({ t: 'pause' });
       if (this.audioWanted) this.send(AudioOut.request(true));
+      if (this.micWanted) this.send(MicIn.request(this, true));
     };
     ws.onmessage = (e) => {
       if (typeof e.data === 'string') this.onMessage(JSON.parse(e.data));
@@ -204,6 +207,18 @@ class Session {
         } else if (m.state === 'on' && App.activeSession() === this) {
           toast(`Sound on · ${this.dev.name}`);
         }
+        break;
+      case 'mic':
+        if (m.state === 'error') {
+          toast(`${this.dev.name}: microphone failed. ${m.msg}`, 5000);
+          if (App.activeSession() === this) MicIn.stop();
+        } else if (m.state === 'on' && App.activeSession() === this) {
+          toast(`Microphone → ${m.target}${m.virtual ? ' (apps can use it as a mic)' : ''}`, 3500);
+        }
+        break;
+      case 'mic_targets':
+        this.micTargets = m.targets || [];
+        if (openSheetId === 'sheet-settings' && App.activeSession() === this) renderSettings();
         break;
       case 'ls':
         if (m.req === Files.req) Files.render(this, m);
@@ -693,6 +708,9 @@ function updateToolbar() {
   const tb = $('#toolbar');
   tb.querySelector('[data-act=mode]').innerHTML = ICONS[prefs.mode === 'direct' ? 'direct' : 'trackpad'];
   tb.querySelector('[data-act=keyboard]').classList.toggle('on', document.activeElement === kbd);
+  const mb = tb.querySelector('[data-act=mic]');
+  mb.innerHTML = ICONS[MicIn.on ? 'micOn' : 'micOff'];
+  mb.classList.toggle('live', MicIn.on);
   const ab = tb.querySelector('[data-act=audio]');
   ab.innerHTML = ICONS[AudioOut.on ? 'audioOn' : 'audioOff'];
   ab.classList.toggle('on', AudioOut.on);
@@ -714,6 +732,18 @@ function renderSettings() {
     mon.appendChild(b);
   }
   if (!mon.children.length) mon.innerHTML = '<button disabled>—</button>';
+  const mt = $('#seg-mictarget');
+  mt.innerHTML = '';
+  const chosen = s ? ((prefs.micTarget || {})[s.id] || '') : '';
+  const opts = [{ name: '', label: 'Automatic' }].concat(((s && s.micTargets) || []).map(t => ({
+    name: t.name, label: `${t.virtual ? '🎙 ' : '🔊 '}${t.name}${t.virtual ? ' (as microphone)' : ''}` })));
+  for (const o of opts) {
+    const b = document.createElement('button');
+    b.dataset.v = o.name;
+    b.textContent = o.label;
+    b.classList.toggle('on', o.name === chosen);
+    mt.appendChild(b);
+  }
   $('#speed').value = prefs.speed;
   $('#speed-val').textContent = `(${prefs.speed.toFixed(1)}×)`;
   $('#swap-cmd').checked = prefs.swap;
@@ -747,6 +777,13 @@ function setupChrome() {
     const v = +e.target.dataset.v; const s = App.activeSession();
     if (!v || !s) return;
     s.mon = v; s.send({ t: 'mon', i: v }); s.resetZoom(); renderSettings();
+  });
+  $('#seg-mictarget').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); const s = App.activeSession();
+    if (!b || !s) return;
+    prefs.micTarget = Object.assign({}, prefs.micTarget, { [s.id]: b.dataset.v });
+    savePrefs(); renderSettings();
+    if (s.micWanted) s.send(MicIn.request(s, true));
   });
   $('#speed').addEventListener('input', (e) => { prefs.speed = +e.target.value; savePrefs(); renderSettings(); });
   $('#swap-cmd').addEventListener('change', (e) => { prefs.swap = e.target.checked; savePrefs(); });
@@ -808,11 +845,14 @@ function onAction(act) {
       break;
     case 'fit': if (s) s.resetZoom(); break;
     case 'audio': AudioOut.toggle(); break;
+    case 'mic': MicIn.toggle(); break;
     case 'clipboard': openSheet('sheet-clipboard'); break;
     case 'file':
       if (s) Files.open(s);
       break;
-    case 'settings': renderSettings(); openSheet('sheet-settings'); break;
+    case 'settings':
+      if (s) s.send({ t: 'mic_targets' });
+      renderSettings(); openSheet('sheet-settings'); break;
   }
 }
 
@@ -917,6 +957,117 @@ const AudioOut = {
 document.addEventListener('pointerdown', () => {
   if (AudioOut.on && AudioOut.ctx && AudioOut.ctx.state !== 'running') AudioOut.ctx.resume();
 }, true);
+
+// --------------------------------------------------------------------------- Microphone (phone -> computer)
+const MicIn = {
+  on: false,
+  ctx: null,
+  stream: null,
+  node: null,
+  encoder: null,
+  codec: 'opus',
+  session: null,
+  ts: 0,
+  request(s, on) {
+    const target = (prefs.micTarget || {})[s.id] || null;
+    return { t: 'mic', on, codec: this.codec, rate: this.codec === 'opus' ? 48000 : 16000, target };
+  },
+  setAudioSession(type) {
+    try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (_) { /* unsupported */ }
+  },
+  // Must start from a tap: the permission prompt and audio both need a user gesture.
+  async toggle() {
+    if (this.on) { this.stop(); toast('Microphone off'); return; }
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast('The microphone needs the hub opened over HTTPS (for example via Tailscale serve)', 5000);
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !window.AudioWorkletNode) { toast('This browser cannot capture audio'); return; }
+    this.setAudioSession('play-and-record');
+    this.ctx = new AC({ latencyHint: 'interactive' });
+    this.ctx.resume();
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      await this.ctx.audioWorklet.addModule('audio-worklet.js');
+      this.codec = await this.pickCodec();
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      this.node = new AudioWorkletNode(this.ctx, 'hd-mic', {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+        processorOptions: { rate: this.codec === 'opus' ? 48000 : 16000 },
+      });
+      this.node.port.onmessage = (e) => this.onChunk(e.data);
+      src.connect(this.node);
+      this.node.connect(this.ctx.destination);   // outputs silence; keeps the graph running
+      const track = this.stream.getAudioTracks()[0];
+      track.addEventListener('ended', () => { if (this.on) { this.stop(); toast('Microphone stopped'); } });
+    } catch (err) {
+      this.cleanup();
+      toast(err && err.name === 'NotAllowedError' ? 'Microphone permission was denied'
+        : `Microphone unavailable: ${(err && err.message) || err}`, 4000);
+      return;
+    }
+    this.on = true;
+    updateToolbar();
+    App.syncMic();
+  },
+  async pickCodec() {
+    if (!window.AudioEncoder) return 'pcm';
+    try {
+      const r = await AudioEncoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 });
+      return r.supported ? 'opus' : 'pcm';
+    } catch (_) { return 'pcm'; }
+  },
+  makeEncoder() {
+    this.encoder = new AudioEncoder({
+      output: (chunk) => {
+        const b = new Uint8Array(chunk.byteLength + 1);
+        b[0] = 6;
+        chunk.copyTo(b.subarray(1));
+        this.sendBin(b.buffer);
+      },
+      error: (e) => { console.warn('mic encoder', e); this.encoder = null; },
+    });
+    this.encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 });
+  },
+  onChunk(f32) {
+    if (!this.on || !this.session) return;
+    if (this.codec === 'opus') {
+      if (!this.encoder || this.encoder.state === 'closed') this.makeEncoder();
+      if (this.encoder.encodeQueueSize > 10) return;
+      const ad = new AudioData({ format: 'f32', sampleRate: 48000, numberOfFrames: f32.length,
+        numberOfChannels: 1, timestamp: this.ts, data: f32 });
+      this.encoder.encode(ad);
+      ad.close();
+      this.ts += 20000;
+    } else {
+      const b = new Int16Array(f32.length + 1);   // first 2 bytes: header byte + padding byte
+      const bytes = new Uint8Array(b.buffer);
+      for (let i = 0; i < f32.length; i++) b[i + 1] = Math.max(-32768, Math.min(32767, f32[i] * 32768));
+      bytes[1] = 6;
+      this.sendBin(b.buffer.slice(1));
+    }
+  },
+  sendBin(buf) {
+    const ws = this.session && this.session.ws;
+    if (ws && ws.readyState === 1 && ws.bufferedAmount < 65536) ws.send(buf);
+  },
+  cleanup() {
+    if (this.stream) this.stream.getTracks().forEach(t => t.stop());
+    if (this.encoder && this.encoder.state !== 'closed') { try { this.encoder.close(); } catch (_) { /* ignore */ } }
+    if (this.ctx) this.ctx.close().catch(() => {});
+    this.stream = this.node = this.encoder = this.ctx = null;
+    this.setAudioSession('playback');
+  },
+  stop() {
+    this.on = false;
+    this.cleanup();
+    updateToolbar();
+    App.syncMic();
+  },
+};
 
 // --------------------------------------------------------------------------- Files (browse + download)
 const CAN_SHARE_FILES = (() => {
@@ -1106,6 +1257,7 @@ const App = {
     const s = this.sessions.get(id);
     if (!s) return;
     if (AudioOut.session === s) AudioOut.switchTo(null);
+    if (MicIn.session === s) MicIn.session = null;
     s.close();
     this.sessions.delete(id);
     this.order = this.order.filter(x => x !== id);
@@ -1115,7 +1267,7 @@ const App = {
   setActive(id) {
     this.activeId = id;
     if (this.layout === 'single') this.render();
-    else { this.renderPanesState(); this.renderTabs(); renderKeybar(); this.syncAudio(); }
+    else { this.renderPanesState(); this.renderTabs(); renderKeybar(); this.syncAudio(); this.syncMic(); }
   },
   setLayout(l) {
     this.layout = this.sessions.size > 1 ? l : 'single';
@@ -1143,6 +1295,7 @@ const App = {
     renderKeybar();
     updateToolbar();
     this.syncAudio();
+    this.syncMic();
     requestAnimationFrame(() => vis.forEach(id => this.sessions.get(id).layout()));
   },
   // Only the active computer's sound plays; the others are asked to stop sending it.
@@ -1154,6 +1307,16 @@ const App = {
       if (w !== !!s.audioWanted) { s.audioWanted = w; s.send(AudioOut.request(w)); }
     }
     if (AudioOut.session !== want) AudioOut.switchTo(want);
+  },
+  // The microphone goes to the active computer only (like sound).
+  syncMic() {
+    const want = MicIn.on && !$('#session').hidden && document.visibilityState === 'visible'
+      ? this.activeSession() : null;
+    for (const s of this.sessions.values()) {
+      const w = s === want;
+      if (w !== !!s.micWanted) { s.micWanted = w; s.send(MicIn.request(s, w)); }
+    }
+    MicIn.session = want;
   },
   renderPanesState() {
     for (const [id, s] of this.sessions) s.pane.classList.toggle('active', id === this.activeId);

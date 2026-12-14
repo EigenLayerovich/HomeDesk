@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import queue
 import sys
 import threading
 import time
@@ -330,6 +331,9 @@ class AudioHub:
         self.buf = np.zeros((0, 2), dtype=np.float32)
         self.backend = None
         self.backend_name = ""
+        # While the phone's microphone plays through the same speakers we capture,
+        # mute what we send back so you don't hear yourself with a delay.
+        self.duck_until = 0.0
 
     # called from executor threads --------------------------------------- #
     def subscribe(self, sub: int, codec: str, bitrate: int) -> str | None:
@@ -406,8 +410,11 @@ class AudioHub:
             if len(self.buf) > RATE:  # producer far ahead of us; drop the backlog
                 self.buf = self.buf[-FRAME * 5:]
             out: list[tuple[int, bytes]] = []
+            ducking = time.monotonic() < self.duck_until
             while len(self.buf) >= FRAME:
                 frame, self.buf = self.buf[:FRAME], self.buf[FRAME:]
+                if ducking:
+                    frame = frame * 0.03
                 packets = {b: enc.encode(frame) for b, enc in self.encoders.items()}
                 pcm16 = None
                 for sub, (codec, bitrate) in self.subs.items():
@@ -422,4 +429,115 @@ class AudioHub:
             self.emit(sub, payload)
 
 
-__all__ = ["AudioHub", "probe", "RATE", "PCM_RATE"]
+# --------------------------------------------------------------------------- #
+# Microphone: phone -> computer
+# --------------------------------------------------------------------------- #
+VIRTUAL_HINTS = ("cable input", "vb-audio", "blackhole", "homedesk", "voicemeeter", "loopback audio")
+
+
+def mic_targets() -> list[dict]:
+    """Output devices the phone's microphone can be played into.
+
+    "virtual" devices are audio cables (VB-CABLE, BlackHole...): whatever is played
+    into them shows up as a microphone that Zoom/Teams/Discord can select.
+    """
+    import soundcard as sc
+    default = sc.default_speaker().name
+    out = []
+    for spk in sc.all_speakers():
+        virtual = any(h in spk.name.lower() for h in VIRTUAL_HINTS)
+        if virtual or spk.name == default:
+            out.append({"name": spk.name, "virtual": virtual, "default": spk.name == default})
+    out.sort(key=lambda t: (not t["virtual"], t["name"].lower()))
+    return out
+
+
+class MicPlayer:
+    """Plays one phone's microphone stream on an output device of this computer."""
+
+    def __init__(self, target: str | None, codec: str, rate: int, hub: AudioHub | None):
+        self.codec = "pcm" if codec == "pcm" else "opus"
+        self.rate = int(rate) if self.codec == "pcm" else RATE
+        self.hub = hub
+        self.queue: queue.Queue = queue.Queue()
+        self.running = True
+        self.decoder = None
+        if self.codec == "opus":
+            import av
+            self.av = av
+            self.decoder = av.CodecContext.create("libopus", "r")
+            self.decoder.sample_rate = RATE
+            self.decoder.layout = "mono"
+        if IS_WIN:
+            import ctypes
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+        import soundcard as sc
+        default = sc.default_speaker()
+        # Default: a virtual cable if one is installed (so apps can use the phone as a
+        # microphone), otherwise the speakers.
+        cables = [s for s in sc.all_speakers() if any(h in s.name.lower() for h in VIRTUAL_HINTS)]
+        self.speaker = cables[0] if cables else default
+        if target:
+            match = [s for s in sc.all_speakers() if s.name == target]
+            if not match:
+                raise RuntimeError(f"audio device '{target}' not found")
+            self.speaker = match[0]
+        self.virtual = any(h in self.speaker.name.lower() for h in VIRTUAL_HINTS)
+        # Our own playback is only re-captured when it goes to the captured (default) speakers;
+        # macOS ScreenCaptureKit already excludes this process's audio.
+        self.echo_risk = not self.virtual and self.speaker.name == default.name and not IS_MAC
+        self.thread = threading.Thread(target=self._run, name="mic-player", daemon=True)
+        self.thread.start()
+        log.info("Phone microphone -> %s", self.speaker.name)
+
+    @property
+    def target_name(self) -> str:
+        return self.speaker.name
+
+    def feed(self, payload: bytes):
+        """Event loop: decode one packet and queue it for playback."""
+        if self.codec == "opus":
+            pcm = []
+            for fr in self.decoder.decode(self.av.Packet(payload)):
+                a = fr.to_ndarray().reshape(-1)
+                pcm.append(a.astype(np.float32) / 32768.0 if a.dtype == np.int16 else a.astype(np.float32))
+            if not pcm:
+                return
+            mono = np.concatenate(pcm)
+        else:
+            mono = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
+            if self.rate != RATE and len(mono):
+                n_out = int(round(len(mono) * RATE / self.rate))
+                mono = np.interp(np.linspace(0, len(mono) - 1, n_out), np.arange(len(mono)), mono)
+                mono = mono.astype(np.float32)
+        if self.hub is not None and self.echo_risk and len(mono) and float(np.sqrt(np.mean(mono ** 2))) > 0.01:
+            self.hub.duck_until = time.monotonic() + 0.4   # half-duplex while you talk
+        if self.queue.qsize() > 10:        # ~200 ms behind: drop backlog to stay live
+            while self.queue.qsize() > 2:
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    break
+        self.queue.put_nowait(mono)
+
+    def _run(self):
+        try:
+            if IS_WIN:
+                import ctypes
+                ctypes.windll.ole32.CoInitializeEx(None, 0)
+            with self.speaker.player(samplerate=RATE, channels=2, blocksize=FRAME) as player:
+                while self.running:
+                    try:
+                        mono = self.queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    player.play(np.repeat(mono[:, None], 2, axis=1))
+        except Exception as e:  # noqa: BLE001
+            log.warning("microphone playback failed: %r", e)
+
+    def stop(self):
+        self.running = False
+        log.info("Phone microphone stopped")
+
+
+__all__ = ["AudioHub", "MicPlayer", "mic_targets", "probe", "RATE", "PCM_RATE"]

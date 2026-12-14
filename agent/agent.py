@@ -59,7 +59,7 @@ from PIL import Image  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio  # noqa: E402
 
-B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO = 1, 2, 3, 4, 5
+B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC = 1, 2, 3, 4, 5, 6
 DOWN_CHUNK = 256 * 1024   # file download chunk size
 DOWN_WINDOW = 16          # chunks in flight before waiting for the hub (4 MiB)
 MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
@@ -575,6 +575,7 @@ class Viewer:
         self.refined = True
         self.last_cursor = None
         self.closed = False
+        self.mic: audio.MicPlayer | None = None
         self.task = asyncio.create_task(self.run())
 
     def send(self, msg: dict):
@@ -707,6 +708,11 @@ class Viewer:
         elif t == "release":
             if inp:
                 inp.submit(inp.release_all)
+        elif t == "mic":
+            asyncio.create_task(self._mic(bool(m.get("on")), str(m.get("codec", "opus")),
+                                          int(m.get("rate", 48000)), m.get("target")))
+        elif t == "mic_targets":
+            asyncio.create_task(self._mic_targets())
         elif t == "audio":
             asyncio.create_task(self._audio(bool(m.get("on")), str(m.get("codec", "opus")), int(m.get("kbps", 64))))
         elif t == "ls":
@@ -730,6 +736,41 @@ class Viewer:
             self.send({"t": "audio", "state": "error", "msg": err})
         else:
             self.send({"t": "audio", "state": "on", "backend": hub.backend_name, "codec": codec})
+
+    async def _mic_targets(self):
+        try:
+            targets = await asyncio.get_running_loop().run_in_executor(None, audio.mic_targets)
+            self.send({"t": "mic_targets", "targets": targets})
+        except Exception as e:  # noqa: BLE001
+            self.send({"t": "mic_targets", "targets": [], "error": str(e)})
+
+    async def _mic(self, on: bool, codec: str, rate: int, target):
+        loop = asyncio.get_running_loop()
+        if self.mic:
+            self.mic.stop()
+            self.mic = None
+        if not on:
+            self.send({"t": "mic", "state": "off"})
+            return
+        try:
+            mic = await loop.run_in_executor(
+                None, lambda: audio.MicPlayer(str(target) if target else None, codec, rate, self.agent.audio))
+        except Exception as e:  # noqa: BLE001
+            log.warning("microphone start failed: %r", e)
+            self.send({"t": "mic", "state": "error", "msg": str(e)})
+            return
+        if self.closed:
+            mic.stop()
+            return
+        self.mic = mic
+        self.send({"t": "mic", "state": "on", "target": mic.target_name, "virtual": mic.virtual})
+
+    def mic_packet(self, payload: bytes):
+        if self.mic:
+            try:
+                self.mic.feed(payload)
+            except Exception as e:  # noqa: BLE001
+                log.debug("bad microphone packet: %r", e)
 
     async def _ls(self, path: str, hidden: bool, req):
         try:
@@ -759,6 +800,9 @@ class Viewer:
     def close(self):
         self.closed = True
         self.task.cancel()
+        if self.mic:
+            self.mic.stop()
+            self.mic = None
         self.agent.loop.run_in_executor(None, self.agent.audio.unsubscribe, self.vid)
 
 
@@ -923,6 +967,11 @@ class Agent:
                 dl.task.cancel()
 
     def on_binary(self, data: bytes):
+        if len(data) >= 5 and data[0] == B_MIC:
+            v = self.viewers.get(struct.unpack_from(">I", data, 1)[0])
+            if v:
+                v.mic_packet(data[5:])
+            return
         if len(data) >= 5 and data[0] == B_FILE:
             tid = struct.unpack_from(">I", data, 1)[0]
             f = self.files.get(tid)

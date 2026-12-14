@@ -48,6 +48,7 @@ B_THUMB = 2   # agent -> hub           : dashboard thumbnail
 B_FILE = 3    # hub -> agent           : file upload chunk
 B_DOWN = 4    # agent -> hub           : file download chunk
 B_AUDIO = 5   # agent -> hub -> viewer : audio packet (Opus or PCM)
+B_MIC = 6     # viewer -> hub -> agent : microphone packet (Opus or PCM)
 
 
 # --------------------------------------------------------------------------- #
@@ -609,6 +610,12 @@ class Hub:
                         continue
                     if isinstance(obj, dict) and agent is d.peer:
                         agent.send({"type": "in", "vid": vid, "msg": obj})
+                elif msg.type == WSMsgType.BINARY:
+                    data = msg.data
+                    # Microphone packets: small, and dropped rather than queued if the link is slow.
+                    if (data[:1] == bytes([B_MIC]) and len(data) <= 16384 and agent is d.peer
+                            and agent.queue.qsize() < 100):
+                        agent.send(struct.pack(">BI", B_MIC, vid) + data[1:])
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:

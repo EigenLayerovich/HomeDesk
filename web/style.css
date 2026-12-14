@@ -166,3 +166,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .share-ready { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--panel-2);
   border-radius: 10px; padding: 8px 10px; font-size: 14px; }
 .share-ready span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.icon-btn.live { background: rgba(255,107,107,.18); color: var(--bad); }
+.seg.seg-col { flex-direction: column; }
+.seg.seg-col button { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
