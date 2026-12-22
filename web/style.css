@@ -170,3 +170,20 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .icon-btn.live { background: rgba(255,107,107,.18); color: var(--bad); }
 .seg.seg-col { flex-direction: column; }
 .seg.seg-col button { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* shared clipboard card */
+.clip-card { grid-column: 1 / -1; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.clip-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.clip-title { font-weight: 600; }
+.clip-info { color: var(--muted); font-size: 13px; }
+.clip-preview { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; max-height: 4.2em; overflow: hidden;
+  white-space: pre-wrap; word-break: break-word; }
+.clip-preview:empty { display: none; }
+.switch { position: relative; width: 46px; height: 28px; flex: 0 0 auto; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch span { position: absolute; inset: 0; background: var(--line); border-radius: 999px; transition: background .2s; }
+.switch span::after { content: ""; position: absolute; left: 3px; top: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: #fff; transition: transform .2s; }
+.switch input:checked + span { background: var(--ok); }
+.switch input:checked + span::after { transform: translateX(18px); }

@@ -37,6 +37,11 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 * **Microphone from the phone**: tap the 🎙 button to send your phone's microphone to the computer (Opus at 32 kbit/s, with the phone's echo cancellation and noise suppression). In Settings, choose where it goes:
   * **A virtual audio cable** (recommended, chosen automatically when installed). Your phone becomes a microphone that Zoom, Teams, Discord and other apps can select. On Windows install the free [VB-CABLE](https://vb-audio.com/Cable/) and pick *CABLE Output* as the microphone in your app. On Mac install [BlackHole](https://existential.audio/blackhole/) and pick *BlackHole 2ch*.
   * **The speakers**, to talk to someone sitting at the computer. If sound streaming is also on, the computer's sound is muted for you while you speak, so you don't hear your own voice coming back.
+* **Automatic clipboard sync between computers**: copy text on the MacBook and paste it on the Lenovo, or the other way round, with nothing to tap. Changes are shared within about a second. A **Shared clipboard** card on the device list shows the latest copy, lets you copy it to your phone, send your phone's clipboard to all computers, or switch sync off.
+  * Text only (up to 1 MB). Images and files aren't synced.
+  * Passwords copied from password managers (1Password, Bitwarden, KeePass…) are never synced: items they mark as concealed are skipped on Windows and macOS.
+  * The hub keeps only the most recent text, in memory, and forgets it when you switch sync off. Nothing is written to disk.
+  * Linux computers need `xclip` or `xsel` installed.
 * **Clipboard**: send text and paste it on the remote, type it out, or fetch the remote clipboard. This also lets you copy from the Mac and paste on the Lenovo.
 * **Files in both directions**
   * *Get from computer*: browse folders (shortcuts for Home, Desktop, Documents, Downloads and drives) and tap a file to download it to your phone. A whole folder can be downloaded as a `.zip` that is built on the fly. On iPhone, the **⇪** button opens the share sheet, so you can *Save to Files*, AirDrop it or open it in an app. Large files stream with flow control, so even multi-GB downloads don't fill up memory on the hub.
@@ -143,7 +148,8 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Work on both computers | Open both (or **Control all**). Tap a tab to switch, or ◫ for split view. In split view, tap a pane to make it active |
 | Get a file from a computer | Files button → *Get from computer* → open the folder → tap the file. On iPhone, ⇪ → *Save to Files* |
 | Grab a whole folder | Open it in *Get from computer* → **⬇ Folder .zip** |
-| Copy from Mac to Windows | Clipboard sheet → *Get remote clipboard* on the Mac → switch to the Lenovo → *Paste on remote* |
+| Copy from Mac to Windows | Just copy on the Mac and paste on the Lenovo: clipboard sync does it automatically |
+| Get a computer's copied text onto my phone | Device list → Shared clipboard → *Copy to this phone* |
 | Hear the computer | Tap the 🔈 speaker button in the toolbar (tap again to mute) |
 | Talk into Zoom/Teams on the computer from my phone | Install VB-CABLE (Windows) or BlackHole (Mac), tap 🎙, and select it as the microphone in the app |
 | Save mobile data | Settings → *Data saver* |

@@ -37,7 +37,22 @@
       <button id="btn-back-session" class="btn" hidden>Sessions</button>
       <button id="btn-logout" class="btn ghost" title="Sign out">Sign out</button>
     </header>
-    <main id="device-list" class="device-grid"></main>
+    <main id="device-list" class="device-grid">
+      <div id="clip-card" class="card clip-card" hidden>
+        <div class="clip-head">
+          <span class="clip-title">📋 Shared clipboard</span>
+          <label class="switch" title="Sync the clipboard between your computers">
+            <input type="checkbox" id="clip-sync"><span></span>
+          </label>
+        </div>
+        <div id="clip-info" class="clip-info"></div>
+        <div id="clip-preview" class="clip-preview"></div>
+        <div class="btn-row" id="clip-actions">
+          <button class="btn small" id="clip-dash-copy">Copy to this phone</button>
+          <button class="btn small" id="clip-dash-send">Send phone clipboard to computers</button>
+        </div>
+      </div>
+    </main>
     <p id="empty-hint" class="muted center" hidden>
       No devices registered yet. On the hub run <code>python hub.py add-device "My Mac"</code>,
       then start the agent on that computer with the token it prints.
@@ -112,7 +127,11 @@
       <button class="btn" id="clip-get">Get remote clipboard</button>
       <button class="btn" id="clip-copy">Copy to this device</button>
     </div>
-    <p class="help">Tip: with two computers open, fetch the clipboard from one, switch to the other and paste.</p>
+    <div class="btn-row">
+      <button class="btn" id="clip-all">Send to all computers</button>
+      <button class="btn" id="clip-shared">Use shared clipboard</button>
+    </div>
+    <p class="help" id="clip-sync-help">With clipboard sync on, anything you copy on one computer is ready to paste on the others.</p>
     <button class="btn" data-close>Done</button>
   </div>
 

@@ -58,6 +58,7 @@ from PIL import Image  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio  # noqa: E402
+import clipsync  # noqa: E402
 
 B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC = 1, 2, 3, 4, 5, 6
 DOWN_CHUNK = 256 * 1024   # file download chunk size
@@ -823,6 +824,7 @@ class Agent:
         self.files: dict[int, tuple] = {}
         self.downloads: dict[int, Download] = {}
         self.audio = audio.AudioHub(self._emit_audio, self._audio_error)
+        self.clip = clipsync.ClipSync(self._announce_clip)
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # outgoing ---------------------------------------------------------- #
@@ -846,6 +848,10 @@ class Agent:
             if vid in self.viewers and self.queue.qsize() < 60:
                 self.send_bytes(struct.pack(">BI", B_AUDIO, vid) + payload)
         self.loop.call_soon_threadsafe(send)
+
+    def _announce_clip(self, text: str):
+        """Watcher thread: this computer's clipboard has new text; share it via the hub."""
+        self.loop.call_soon_threadsafe(self.send_json, {"type": "clip_update", "text": text})
 
     def _audio_error(self, msg: str):
         def send():
@@ -927,6 +933,7 @@ class Agent:
                     self.files.clear()
                     for dl in list(self.downloads.values()):
                         dl.task.cancel()
+                    self.clip.stop()  # the hub re-enables it on reconnect
                 log.info("Disconnected from hub")
 
     # incoming ------------------------------------------------------------ #
@@ -955,6 +962,17 @@ class Agent:
             self.file_start(m)
         elif t == "file_end":
             self.file_end(m["tid"])
+        elif t == "clip_sync":
+            if m.get("on"):
+                self.clip.start()
+            else:
+                self.clip.stop()
+        elif t == "clip_set":
+            text = m.get("text")
+            if isinstance(text, str):
+                fut = self.loop.run_in_executor(None, self.clip.apply, text)
+                fut.add_done_callback(lambda f: f.exception() and log.warning(
+                    "couldn't apply shared clipboard: %r", f.exception()))
         elif t == "dl_get":
             self.downloads[m["tid"]] = Download(self, m["tid"], str(m.get("path", "")), bool(m.get("zip")))
         elif t == "dl_ack":

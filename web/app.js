@@ -846,7 +846,18 @@ function onAction(act) {
     case 'fit': if (s) s.resetZoom(); break;
     case 'audio': AudioOut.toggle(); break;
     case 'mic': MicIn.toggle(); break;
-    case 'clipboard': openSheet('sheet-clipboard'); break;
+    case 'clipboard':
+      openSheet('sheet-clipboard');
+      api('/api/devices').then(r => r.json()).then(j => {
+        sharedClip = j.clipboard || null;
+        const on = !!(sharedClip && sharedClip.sync);
+        $('#clip-all').disabled = !on;
+        $('#clip-shared').disabled = !on || !sharedClip.length;
+        $('#clip-sync-help').textContent = on
+          ? 'Clipboard sync is on: anything you copy on one computer is ready to paste on the others.'
+          : 'Tip: turn on clipboard sync on the device list to share copies between computers automatically.';
+      }).catch(() => {});
+      break;
     case 'file':
       if (s) Files.open(s);
       break;
@@ -1360,11 +1371,15 @@ async function showDash() {
 }
 function stopDash() { clearInterval(dashTimer); clearInterval(thumbTimer); dashTimer = thumbTimer = null; }
 
+let sharedClip = null;
 async function refreshDevices() {
   try {
     const r = await api('/api/devices');
-    devices = (await r.json()).devices;
+    const j = await r.json();
+    devices = j.devices;
+    sharedClip = j.clipboard || null;
   } catch (_) { return; }
+  renderClipCard();
   const list = $('#device-list');
   $('#empty-hint').hidden = devices.length > 0;
   const online = devices.filter(d => d.online);
@@ -1400,6 +1415,74 @@ async function refreshDevices() {
   }
   list.querySelectorAll('.device').forEach(c => { if (!seen.has(c.dataset.id)) c.remove(); });
 }
+// --------------------------------------------------------------------------- Shared clipboard
+function renderClipCard() {
+  const card = $('#clip-card');
+  const c = sharedClip;
+  card.hidden = !c || devices.length === 0;
+  if (!c) return;
+  const sw = $('#clip-sync');
+  if (document.activeElement !== sw) sw.checked = c.sync;
+  $('#clip-actions').hidden = !c.sync;
+  $('#clip-preview').textContent = c.sync && c.length ? c.preview + (c.length > c.preview.length ? '…' : '') : '';
+  $('#clip-info').textContent = !c.sync ? 'Off. Turn on to copy on one computer and paste on the others.'
+    : c.length ? `Last copied on ${c.from === 'phone' ? 'this phone' : c.from} · ${ago(c.at)} · ${c.length} characters`
+      : 'On. Copy text on any computer and it is ready to paste on the others.';
+}
+async function fullSharedClip() {
+  if (sharedClip && sharedClip.text != null) return sharedClip.text;
+  const r = await api('/api/clipboard');
+  return (await r.json()).text || '';
+}
+async function copySharedToPhone() {
+  try {
+    if (sharedClip && sharedClip.text != null) {
+      await navigator.clipboard.writeText(sharedClip.text);   // synchronous within the tap
+    } else {
+      // Large text: let Safari/Chrome wait for the download inside the same user gesture.
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': fetch('/api/clipboard', { credentials: 'same-origin' })
+          .then(r => r.json()).then(j => new Blob([j.text || ''], { type: 'text/plain' })),
+      })]);
+    }
+    toast('Copied to this phone');
+  } catch (err) {
+    toast(`Couldn't copy: ${err.message || err}`);
+  }
+}
+async function sendToAllComputers(text) {
+  if (!text) { toast('Nothing to send'); return; }
+  const r = await api('/api/clipboard', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (j.ok) toast(`Sent to ${j.computers} computer${j.computers === 1 ? '' : 's'}`);
+  else toast(j.error || 'Sending failed');
+  refreshDevices();
+}
+function setupClipboardSync() {
+  $('#clip-sync').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    await api('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clipboard_sync: on }),
+    });
+    toast(on ? 'Clipboard sync on' : 'Clipboard sync off');
+    refreshDevices();
+  });
+  $('#clip-dash-copy').addEventListener('click', copySharedToPhone);
+  $('#clip-dash-send').addEventListener('click', async () => {
+    let text = '';
+    try { text = await navigator.clipboard.readText(); } catch (_) { /* permission or unsupported */ }
+    if (!text) text = prompt('Text to put on all computers\' clipboards:') || '';
+    sendToAllComputers(text);
+  });
+  $('#clip-all').addEventListener('click', () => sendToAllComputers($('#clip-text').value));
+  $('#clip-shared').addEventListener('click', async () => {
+    try { $('#clip-text').value = await fullSharedClip(); } catch (_) { /* ignore */ }
+    if (!$('#clip-text').value) toast('The shared clipboard is empty');
+  });
+}
+
 function refreshThumbs() {
   for (const d of devices.filter(x => x.online)) {
     const img = new Image();
@@ -1428,6 +1511,7 @@ function fixViewport() {
 async function boot() {
   setupChrome();
   Files.setup();
+  setupClipboardSync();
   updateToolbar();
   fixViewport();
   if (window.visualViewport) {

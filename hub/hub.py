@@ -66,6 +66,7 @@ class Config:
         self.data.setdefault("session_gen", 1)
         self.data.setdefault("devices", {})
         self.data.setdefault("allowed_origins", [])
+        self.data.setdefault("settings", {}).setdefault("clipboard_sync", True)
 
     def maybe_reload(self) -> None:
         """Pick up devices added/removed with the CLI while the hub is running."""
@@ -241,6 +242,31 @@ class Hub:
         self.devices: dict[str, Device] = {}
         self.next_id = 1
         self.login_fail: dict[str, tuple[int, float]] = {}
+        self.clip: dict = {}   # latest shared clipboard text: text, hash, from, at
+
+    # -- clipboard sync ---------------------------------------------------- #
+    @property
+    def clip_sync(self) -> bool:
+        return bool(self.cfg.data["settings"].get("clipboard_sync", True))
+
+    def share_clip(self, text: str, origin: str | None, label: str):
+        """New clipboard text from one computer (or the phone): copy it to every other computer."""
+        if not self.clip_sync or not isinstance(text, str) or not text or len(text) > 1_000_000:
+            return
+        h = hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "surrogatepass")).hexdigest()
+        if h == self.clip.get("hash"):
+            return
+        self.clip = {"text": text, "hash": h, "from": label, "at": time.time()}
+        targets = [d for i, d in self.devices.items() if i != origin and d.online]
+        for d in targets:
+            d.peer.send({"type": "clip_set", "text": text})
+        log.info("Clipboard from %s (%d chars) shared with %d computer(s)", label, len(text), len(targets))
+
+    def clip_summary(self) -> dict:
+        c = self.clip
+        text = c.get("text", "")
+        return {"sync": self.clip_sync, "from": c.get("from"), "at": c.get("at"), "length": len(text),
+                "preview": text[:300], "text": text if len(text) <= 20000 else None}
 
     def device(self, dev_id: str) -> Device:
         if dev_id not in self.devices:
@@ -362,7 +388,40 @@ class Hub:
         self.cfg.maybe_reload()
         devs = [self.device_json(i, m) for i, m in self.cfg.data["devices"].items()]
         devs.sort(key=lambda x: (not x["online"], x["name"].lower()))
-        return web.json_response({"devices": devs})
+        return web.json_response({"devices": devs, "clipboard": self.clip_summary()})
+
+    async def get_clipboard(self, req: web.Request):
+        self.require(req)
+        return web.json_response(dict(self.clip_summary(), text=self.clip.get("text", "")),
+                                 headers={"Cache-Control": "no-store"})
+
+    async def post_clipboard(self, req: web.Request):
+        """Text from the phone: put it on every computer's clipboard."""
+        self.require(req, check_origin=True)
+        body = await req.json()
+        text = body.get("text")
+        if not isinstance(text, str) or not text:
+            raise web.HTTPBadRequest(text="text required")
+        if not self.clip_sync:
+            return web.json_response({"ok": False, "error": "Clipboard sync is turned off."}, status=409)
+        self.clip.pop("hash", None)  # always send, even if identical
+        self.share_clip(text, None, "phone")
+        return web.json_response({"ok": True, "computers": sum(1 for d in self.devices.values() if d.online)})
+
+    async def post_settings(self, req: web.Request):
+        self.require(req, check_origin=True)
+        body = await req.json()
+        if "clipboard_sync" in body:
+            on = bool(body["clipboard_sync"])
+            self.cfg.data["settings"]["clipboard_sync"] = on
+            self.cfg.save()
+            if not on:
+                self.clip = {}  # don't keep clipboard text around once sync is off
+            for d in self.devices.values():
+                if d.online:
+                    d.peer.send({"type": "clip_sync", "on": on})
+            log.info("Clipboard sync turned %s", "on" if on else "off")
+        return web.json_response({"ok": True, "settings": self.cfg.data["settings"]})
 
     async def thumb(self, req: web.Request):
         self.require(req)
@@ -503,6 +562,7 @@ class Hub:
         log.info("Device online: %s (%s, %s) from %s", name, d.info.get("hostname"),
                  d.info.get("os"), self.client_ip(req))
         peer.send({"type": "welcome", "name": name, "hub_version": VERSION})
+        peer.send({"type": "clip_sync", "on": self.clip_sync})
 
         try:
             async for msg in ws:
@@ -559,7 +619,9 @@ class Hub:
         except ValueError:
             return
         t = m.get("type")
-        if t == "to_viewer":
+        if t == "clip_update":
+            self.share_clip(m.get("text"), d.id, self.cfg.data["devices"].get(d.id, {}).get("name", d.id))
+        elif t == "to_viewer":
             v = d.viewers.get(m.get("vid"))
             if v:
                 v.send(m.get("msg", {}))
@@ -655,6 +717,9 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_get("/api/devices/{id}/thumb", hub.thumb)
     app.router.add_post("/api/devices/{id}/upload", hub.upload)
     app.router.add_get("/api/devices/{id}/download", hub.download)
+    app.router.add_get("/api/clipboard", hub.get_clipboard)
+    app.router.add_post("/api/clipboard", hub.post_clipboard)
+    app.router.add_post("/api/settings", hub.post_settings)
     app.router.add_get("/ws/agent", hub.ws_agent)
     app.router.add_get("/ws/view/{id}", hub.ws_view)
 
