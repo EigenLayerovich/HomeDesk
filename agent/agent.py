@@ -60,7 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio  # noqa: E402
 import clipsync  # noqa: E402
 
-B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC = 1, 2, 3, 4, 5, 6
+B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC, B_CLIP_IMG = 1, 2, 3, 4, 5, 6, 7
 DOWN_CHUNK = 256 * 1024   # file download chunk size
 DOWN_WINDOW = 16          # chunks in flight before waiting for the hub (4 MiB)
 MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
@@ -849,9 +849,14 @@ class Agent:
                 self.send_bytes(struct.pack(">BI", B_AUDIO, vid) + payload)
         self.loop.call_soon_threadsafe(send)
 
-    def _announce_clip(self, text: str):
-        """Watcher thread: this computer's clipboard has new text; share it via the hub."""
-        self.loop.call_soon_threadsafe(self.send_json, {"type": "clip_update", "text": text})
+    def _announce_clip(self, kind: str, payload):
+        """Watcher thread: this computer's clipboard has new content; share it via the hub."""
+        if kind == "text":
+            self.loop.call_soon_threadsafe(self.send_json, {"type": "clip_update", "text": payload})
+        else:
+            png, header = payload
+            hdr = json.dumps(header).encode()
+            self.loop.call_soon_threadsafe(self.send_bytes, struct.pack(">BI", B_CLIP_IMG, len(hdr)) + hdr + png)
 
     def _audio_error(self, msg: str):
         def send():
@@ -985,6 +990,13 @@ class Agent:
                 dl.task.cancel()
 
     def on_binary(self, data: bytes):
+        if len(data) >= 5 and data[0] == B_CLIP_IMG:
+            hlen = struct.unpack_from(">I", data, 1)[0]
+            image = bytes(data[5 + hlen:])
+            fut = self.loop.run_in_executor(None, self.clip.apply_image, image)
+            fut.add_done_callback(lambda f: f.exception() and log.warning(
+                "couldn't apply shared clipboard image: %r", f.exception()))
+            return
         if len(data) >= 5 and data[0] == B_MIC:
             v = self.viewers.get(struct.unpack_from(">I", data, 1)[0])
             if v:

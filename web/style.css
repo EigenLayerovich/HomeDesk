@@ -187,3 +187,5 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
   background: #fff; transition: transform .2s; }
 .switch input:checked + span { background: var(--ok); }
 .switch input:checked + span::after { transform: translateX(18px); }
+.clip-img { max-width: 100%; max-height: 180px; object-fit: contain; align-self: flex-start; border-radius: 8px;
+  border: 1px solid var(--line); background: repeating-conic-gradient(#2a2f3a 0% 25%, #1f232c 0% 50%) 50% / 16px 16px; }

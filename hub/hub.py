@@ -49,6 +49,8 @@ B_FILE = 3    # hub -> agent           : file upload chunk
 B_DOWN = 4    # agent -> hub           : file download chunk
 B_AUDIO = 5   # agent -> hub -> viewer : audio packet (Opus or PCM)
 B_MIC = 6     # viewer -> hub -> agent : microphone packet (Opus or PCM)
+B_CLIP_IMG = 7  # agent <-> hub        : clipboard image: [7][u32 header len][header json][image]
+MAX_CLIP_IMAGE = 25 * 1024 * 1024
 
 
 # --------------------------------------------------------------------------- #
@@ -256,17 +258,39 @@ class Hub:
         h = hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "surrogatepass")).hexdigest()
         if h == self.clip.get("hash"):
             return
-        self.clip = {"text": text, "hash": h, "from": label, "at": time.time()}
+        self.clip = {"kind": "text", "text": text, "hash": h, "from": label, "at": time.time()}
         targets = [d for i, d in self.devices.items() if i != origin and d.online]
         for d in targets:
             d.peer.send({"type": "clip_set", "text": text})
         log.info("Clipboard from %s (%d chars) shared with %d computer(s)", label, len(text), len(targets))
 
+    def share_clip_image(self, data: bytes, header: dict, origin: str | None, label: str):
+        """New clipboard image (PNG/JPEG) from a computer or the phone: copy it to every other computer."""
+        if not self.clip_sync or not data or len(data) > MAX_CLIP_IMAGE:
+            return
+        mime = header.get("mime") if header.get("mime") in ("image/png", "image/jpeg") else "image/png"
+        h = str(header.get("hash") or "raw:" + hashlib.sha256(data).hexdigest())
+        if h == self.clip.get("hash"):
+            return
+        w, hgt = int(header.get("w") or 0), int(header.get("h") or 0)
+        self.clip = {"kind": "image", "image": data, "mime": mime, "w": w, "h": hgt, "hash": h,
+                     "from": label, "at": time.time()}
+        hdr = json.dumps({"hash": h, "mime": mime, "w": w, "h": hgt}).encode()
+        packet = struct.pack(">BI", B_CLIP_IMG, len(hdr)) + hdr + data
+        targets = [d for i, d in self.devices.items() if i != origin and d.online]
+        for d in targets:
+            d.peer.send(packet)
+        log.info("Clipboard image from %s (%dx%d, %d KB) shared with %d computer(s)",
+                 label, w, hgt, len(data) // 1024, len(targets))
+
     def clip_summary(self) -> dict:
         c = self.clip
+        base = {"sync": self.clip_sync, "kind": c.get("kind"), "from": c.get("from"), "at": c.get("at")}
+        if c.get("kind") == "image":
+            return dict(base, w=c["w"], h=c["h"], size=len(c["image"]), mime=c["mime"],
+                        hash=c["hash"][-16:], length=0, preview="", text=None)
         text = c.get("text", "")
-        return {"sync": self.clip_sync, "from": c.get("from"), "at": c.get("at"), "length": len(text),
-                "preview": text[:300], "text": text if len(text) <= 20000 else None}
+        return dict(base, length=len(text), preview=text[:300], text=text if len(text) <= 20000 else None)
 
     def device(self, dev_id: str) -> Device:
         if dev_id not in self.devices:
@@ -394,6 +418,38 @@ class Hub:
         self.require(req)
         return web.json_response(dict(self.clip_summary(), text=self.clip.get("text", "")),
                                  headers={"Cache-Control": "no-store"})
+
+    async def get_clipboard_image(self, req: web.Request):
+        self.require(req)
+        if self.clip.get("kind") != "image":
+            raise web.HTTPNotFound()
+        ext = "png" if self.clip["mime"] == "image/png" else "jpg"
+        return web.Response(body=self.clip["image"], content_type=self.clip["mime"], headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="clipboard.{ext}"'})
+
+    async def post_clipboard_image(self, req: web.Request):
+        """An image from the phone (PNG or JPEG body): put it on every computer's clipboard."""
+        self.require(req, check_origin=True)
+        if not self.clip_sync:
+            return web.json_response({"ok": False, "error": "Clipboard sync is turned off."}, status=409)
+        mime = req.content_type
+        if mime not in ("image/png", "image/jpeg"):
+            return web.json_response({"ok": False, "error": "Send a PNG or JPEG image."}, status=415)
+        if (req.content_length or 0) > MAX_CLIP_IMAGE:
+            return web.json_response({"ok": False, "error": "Image is larger than 25 MB."}, status=413)
+        data = bytearray()
+        async for chunk in req.content.iter_chunked(256 * 1024):
+            data += chunk
+            if len(data) > MAX_CLIP_IMAGE:
+                return web.json_response({"ok": False, "error": "Image is larger than 25 MB."}, status=413)
+        try:
+            w, h = int(req.query.get("w", 0)), int(req.query.get("h", 0))
+        except ValueError:
+            w = h = 0
+        self.clip.pop("hash", None)  # always send, even if identical
+        self.share_clip_image(bytes(data), {"mime": mime, "w": w, "h": h}, None, "phone")
+        return web.json_response({"ok": True, "computers": sum(1 for d in self.devices.values() if d.online)})
 
     async def post_clipboard(self, req: web.Request):
         """Text from the phone: put it on every computer's clipboard."""
@@ -608,6 +664,14 @@ class Hub:
             dl = d.downloads.get(vid)
             if dl:
                 dl.chunks.put_nowait(bytes(data[5:]))
+        elif kind == B_CLIP_IMG:
+            hlen = vid  # for this type the u32 is the header length
+            try:
+                header = json.loads(data[5:5 + hlen])
+            except ValueError:
+                return
+            name = self.cfg.data["devices"].get(d.id, {}).get("name", d.id)
+            self.share_clip_image(bytes(data[5 + hlen:]), header, d.id, name)
         elif kind == B_THUMB:
             d.thumb = bytes(data[5:])
             d.thumb_at = time.time()
@@ -719,6 +783,8 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_get("/api/devices/{id}/download", hub.download)
     app.router.add_get("/api/clipboard", hub.get_clipboard)
     app.router.add_post("/api/clipboard", hub.post_clipboard)
+    app.router.add_get("/api/clipboard/image", hub.get_clipboard_image)
+    app.router.add_post("/api/clipboard/image", hub.post_clipboard_image)
     app.router.add_post("/api/settings", hub.post_settings)
     app.router.add_get("/ws/agent", hub.ws_agent)
     app.router.add_get("/ws/view/{id}", hub.ws_view)

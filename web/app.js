@@ -852,7 +852,7 @@ function onAction(act) {
         sharedClip = j.clipboard || null;
         const on = !!(sharedClip && sharedClip.sync);
         $('#clip-all').disabled = !on;
-        $('#clip-shared').disabled = !on || !sharedClip.length;
+        $('#clip-shared').disabled = !on || (!sharedClip.length && sharedClip.kind !== 'image');
         $('#clip-sync-help').textContent = on
           ? 'Clipboard sync is on: anything you copy on one computer is ready to paste on the others.'
           : 'Tip: turn on clipboard sync on the device list to share copies between computers automatically.';
@@ -1424,10 +1424,44 @@ function renderClipCard() {
   const sw = $('#clip-sync');
   if (document.activeElement !== sw) sw.checked = c.sync;
   $('#clip-actions').hidden = !c.sync;
-  $('#clip-preview').textContent = c.sync && c.length ? c.preview + (c.length > c.preview.length ? '…' : '') : '';
+  const isImg = c.sync && c.kind === 'image';
+  $('#clip-preview').textContent = c.sync && !isImg && c.length ? c.preview + (c.length > c.preview.length ? '…' : '') : '';
+  const img = $('#clip-img');
+  img.hidden = !isImg;
+  if (isImg && img.dataset.hash !== c.hash) {       // only reload when the image changed
+    img.dataset.hash = c.hash;
+    img.src = `/api/clipboard/image?h=${encodeURIComponent(c.hash)}`;
+  }
+  const where = c.from === 'phone' ? 'this phone' : c.from;
   $('#clip-info').textContent = !c.sync ? 'Off. Turn on to copy on one computer and paste on the others.'
-    : c.length ? `Last copied on ${c.from === 'phone' ? 'this phone' : c.from} · ${ago(c.at)} · ${c.length} characters`
-      : 'On. Copy text on any computer and it is ready to paste on the others.';
+    : isImg ? `Image ${c.w ? `${c.w}×${c.h} ` : ''}copied on ${where} · ${ago(c.at)} · ${fmtSize(c.size)}`
+      : c.length ? `Last copied on ${where} · ${ago(c.at)} · ${c.length} characters`
+        : 'On. Copy text or an image on any computer and it is ready to paste on the others.';
+}
+// Clipboard images must be PNG; convert anything else (JPEG, HEIC, WebP...) with a canvas.
+async function toPngBlob(blob, maxSide = 0) {
+  if (blob.type === 'image/png' && !maxSide) return blob;
+  const bmp = await createImageBitmap(blob);
+  let w = bmp.width, h = bmp.height;
+  if (maxSide && Math.max(w, h) > maxSide) { const k = maxSide / Math.max(w, h); w = Math.round(w * k); h = Math.round(h * k); }
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  bmp.close && bmp.close();
+  return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('PNG conversion failed'))), 'image/png'));
+}
+async function sendImageToAllComputers(blob) {
+  let body = blob;
+  if (!['image/png', 'image/jpeg'].includes(blob.type)) body = await toPngBlob(blob);
+  if (body.size > 25 * 1024 * 1024) body = await toPngBlob(blob, 4096);
+  let w = 0, h = 0;
+  try { const b = await createImageBitmap(body); w = b.width; h = b.height; b.close && b.close(); } catch (_) { /* size unknown */ }
+  toast('Sending image…');
+  const r = await api(`/api/clipboard/image?w=${w}&h=${h}`, { method: 'POST', headers: { 'Content-Type': body.type }, body });
+  const j = await r.json().catch(() => ({}));
+  if (j.ok) toast(`Image is on the clipboard of ${j.computers} computer${j.computers === 1 ? '' : 's'}`);
+  else toast(j.error || 'Sending failed');
+  refreshDevices();
 }
 async function fullSharedClip() {
   if (sharedClip && sharedClip.text != null) return sharedClip.text;
@@ -1436,6 +1470,15 @@ async function fullSharedClip() {
 }
 async function copySharedToPhone() {
   try {
+    if (sharedClip && sharedClip.kind === 'image') {
+      // The image download runs inside the tap's ClipboardItem promise (needed by Safari).
+      await navigator.clipboard.write([new ClipboardItem({
+        'image/png': fetch('/api/clipboard/image', { credentials: 'same-origin' })
+          .then(r => r.blob()).then(b => toPngBlob(b)),
+      })]);
+      toast('Image copied to this phone');
+      return;
+    }
     if (sharedClip && sharedClip.text != null) {
       await navigator.clipboard.writeText(sharedClip.text);   // synchronous within the tap
     } else {
@@ -1472,12 +1515,33 @@ function setupClipboardSync() {
   $('#clip-dash-copy').addEventListener('click', copySharedToPhone);
   $('#clip-dash-send').addEventListener('click', async () => {
     let text = '';
-    try { text = await navigator.clipboard.readText(); } catch (_) { /* permission or unsupported */ }
+    if (navigator.clipboard && navigator.clipboard.read) {
+      try {
+        for (const item of await navigator.clipboard.read()) {
+          const imgType = item.types.find(t => t.startsWith('image/'));
+          if (imgType) { await sendImageToAllComputers(await item.getType(imgType)); return; }
+          if (item.types.includes('text/plain')) { text = await (await item.getType('text/plain')).text(); break; }
+        }
+      } catch (_) { /* permission denied or unsupported: fall back to text */ }
+    }
+    if (!text) try { text = await navigator.clipboard.readText(); } catch (_) { /* permission or unsupported */ }
     if (!text) text = prompt('Text to put on all computers\' clipboards:') || '';
     sendToAllComputers(text);
   });
+  $('#clip-dash-photo').addEventListener('click', () => $('#clip-photo-input').click());
+  $('#clip-photo-input').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (f) {
+      try { await sendImageToAllComputers(f); } catch (err) { toast(`Couldn't send the photo: ${err.message || err}`); }
+    }
+  });
   $('#clip-all').addEventListener('click', () => sendToAllComputers($('#clip-text').value));
   $('#clip-shared').addEventListener('click', async () => {
+    if (sharedClip && sharedClip.kind === 'image') {
+      toast('The shared clipboard holds an image. It is already on every computer: just paste');
+      return;
+    }
     try { $('#clip-text').value = await fullSharedClip(); } catch (_) { /* ignore */ }
     if (!$('#clip-text').value) toast('The shared clipboard is empty');
   });
