@@ -189,3 +189,12 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .switch input:checked + span::after { transform: translateX(18px); }
 .clip-img { max-width: 100%; max-height: 180px; object-fit: contain; align-self: flex-start; border-radius: 8px;
   border: 1px solid var(--line); background: repeating-conic-gradient(#2a2f3a 0% 25%, #1f232c 0% 50%) 50% / 16px 16px; }
+
+/* synced folder card */
+#sync-computers:empty, .sync-problems:empty, #sync-recent:empty { display: none; }
+.sync-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.sync-row .who { flex: 1; min-width: 0; }
+.sync-row .state { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.sync-row .state.bad { color: var(--bad); }
+.sync-problems { font-size: 13px; color: var(--bad); overflow-wrap: anywhere; }
+#sync-recent { overflow-wrap: anywhere; }

@@ -37,10 +37,19 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 * **Microphone from the phone**: tap the 🎙 button to send your phone's microphone to the computer (Opus at 32 kbit/s, with the phone's echo cancellation and noise suppression). In Settings, choose where it goes:
   * **A virtual audio cable** (recommended, chosen automatically when installed). Your phone becomes a microphone that Zoom, Teams, Discord and other apps can select. On Windows install the free [VB-CABLE](https://vb-audio.com/Cable/) and pick *CABLE Output* as the microphone in your app. On Mac install [BlackHole](https://existential.audio/blackhole/) and pick *BlackHole 2ch*.
   * **The speakers**, to talk to someone sitting at the computer. If sound streaming is also on, the computer's sound is muted for you while you speak, so you don't hear your own voice coming back.
+* **Synced folder**: everything in **HomeDesk Sync** (in your home folder) is kept the same on all your computers, usually within a few seconds plus transfer time. Changes made offline are exchanged when the computer is back. The **Synced folder** card on the device list shows what each computer is doing, and can pause one computer (for example the MacBook on a phone hotspot) or switch sync off; files then stay where they are.
+  * **Changed on two computers?** Both versions are kept: one becomes `name (conflict, computer, date).ext`. If a file was edited on one computer and deleted on another, the edit wins.
+  * **Changed or deleted by mistake?** When another computer's change replaces or deletes a file, the previous version is moved to the hidden `.homedesk/trash` folder inside the synced folder, for 30 days (up to 5 GB). The computer where *you* deleted the file doesn't keep a copy, so look on one of the others.
+  * Deleting the whole *HomeDesk Sync* folder doesn't delete your files elsewhere; it is filled again. To stop syncing, use the switch.
+  * Interrupted transfers resume, and renamed or moved files aren't sent again.
+  * Files go from one computer to another through the hub, which stores only their names, sizes and checksums. At least one computer that has the newest version must be online.
+  * Not synced: empty folders, links (so Mac `.app` bundles won't work), temporary files (`.tmp`, `.part`, `~$…`, `.DS_Store`…), and on Windows, names Windows doesn't allow. The card lists files that couldn't be synced.
+  * To use a different folder, add `"sync_dir": "D:\\Shared"` to `agent.json` and restart the agent. Don't put it inside OneDrive, iCloud or Dropbox.
+  * It keeps computers in step; it isn't a backup.
 * **Automatic clipboard sync between computers**: copy text or an image on the MacBook and paste it on the Lenovo, or the other way round, with nothing to tap. Changes are shared within about a second (large screenshots take a little longer on slow connections). A **Shared clipboard** card on the device list previews the latest copy, lets you copy it to your phone, send your phone's clipboard or a photo to all computers, or switch sync off.
   * **Text** up to 1 MB and **images** up to 25 MB: screenshots (⌘⇧⌃4, Win+Shift+S), "Copy image" in browsers, Preview, Photos, Paint, Office… Images travel as PNG, so transparency is kept. On Windows they're offered as both PNG and bitmap so every app can paste them.
   * If the clipboard holds both text and a picture (for example cells copied from Excel), the text is synced.
-  * Copied *files* (in Finder or Explorer) aren't synced. Use *Files* in a session for those.
+  * Copied *files* (in Finder or Explorer) aren't synced. Put them in the synced folder instead.
   * Passwords copied from password managers (1Password, Bitwarden, KeePass…) are never synced: items they mark as concealed are skipped on Windows and macOS.
   * The hub keeps only the most recent text, in memory, and forgets it when you switch sync off. Nothing is written to disk.
   * Linux computers need `xclip` installed.
@@ -74,7 +83,7 @@ Copy this folder to the Lenovo, open PowerShell in it and run:
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Role both
 ```
 
-The script:
+The script (it needs administrator rights and asks for them):
 * asks for the **login password** you'll use on your phone,
 * registers the Lenovo itself as a device,
 * sets up the hub and agent to start automatically when you log in (Task Scheduler, restart on failure).
@@ -152,6 +161,7 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Grab a whole folder | Open it in *Get from computer* → **⬇ Folder .zip** |
 | Copy from Mac to Windows | Just copy on the Mac and paste on the Lenovo: clipboard sync does it automatically |
 | Get a computer's copied text or screenshot onto my phone | Device list → Shared clipboard → *Copy to this phone* |
+| Have the same files on both computers | Put them in *HomeDesk Sync* in your home folder |
 | Paste a photo from my phone on a computer | Device list → Shared clipboard → *Send a photo…*, then paste on the computer |
 | Hear the computer | Tap the 🔈 speaker button in the toolbar (tap again to mute) |
 | Talk into Zoom/Teams on the computer from my phone | Install VB-CABLE (Windows) or BlackHole (Mac), tap 🎙, and select it as the microphone in the app |
@@ -170,8 +180,10 @@ python hub.py set-password
 python hub.py logout-all
 ```
 
+**Updating:** get the new code and run the same installer again on each computer. Settings, devices and files are kept. Update the hub computer first.
+
 Config and logs:
-* Hub config: `~/.homedesk/hub.json`. Agent config: `~/.homedesk/agent.json`.
+* Hub config: `~/.homedesk/hub.json`. Index of the synced folder: `~/.homedesk/hub-sync.db`. Agent config: `~/.homedesk/agent.json`.
 * Windows logs: `%LOCALAPPDATA%\HomeDesk\logs`. macOS logs: `~/Library/Logs/HomeDesk`.
 
 Run things by hand (useful for troubleshooting):
@@ -180,6 +192,12 @@ Run things by hand (useful for troubleshooting):
 pip install -r hub/requirements.txt -r agent/requirements.txt
 python hub/hub.py init && python hub/hub.py run
 python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
+```
+
+Run the synced folder's tests (they use temporary folders only):
+
+```bash
+python -m unittest discover tests
 ```
 
 **Linux hosts (X11)** work too (sound via PulseAudio/PipeWire): `pip install -r agent/requirements.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.

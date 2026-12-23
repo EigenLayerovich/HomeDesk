@@ -33,6 +33,8 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import WSMsgType, web
 
+from syncindex import SyncIndex
+
 VERSION = "1.0.0"
 log = logging.getLogger("hub")
 
@@ -69,6 +71,8 @@ class Config:
         self.data.setdefault("devices", {})
         self.data.setdefault("allowed_origins", [])
         self.data.setdefault("settings", {}).setdefault("clipboard_sync", True)
+        self.data["settings"].setdefault("file_sync", True)
+        self.data["settings"].setdefault("file_sync_paused", [])   # device ids
 
     def maybe_reload(self) -> None:
         """Pick up devices added/removed with the CLI while the hub is running."""
@@ -217,6 +221,16 @@ def content_disposition(name: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+class SyncTransfer:
+    """One file on its way from the computer that has it to one that needs it."""
+
+    def __init__(self, source: str):
+        self.source = source
+        self.started: asyncio.Future = asyncio.get_running_loop().create_future()  # -> bool
+        self.chunks: asyncio.Queue = asyncio.Queue(maxsize=8)   # bytes, None (= end) or Exception
+        self.closed = False
+
+
 class Device:
     def __init__(self, dev_id: str):
         self.id = dev_id
@@ -229,6 +243,7 @@ class Device:
         self.thumb_event = asyncio.Event()
         self.uploads: dict[int, asyncio.Future] = {}
         self.downloads: dict[int, "Download"] = {}
+        self.sync_status: dict | None = None
         self.connected_at = 0.0
         self.last_seen = 0.0
 
@@ -245,6 +260,143 @@ class Hub:
         self.next_id = 1
         self.login_fail: dict[str, tuple[int, float]] = {}
         self.clip: dict = {}   # latest shared clipboard text: text, hash, from, at
+        self.sync_index = SyncIndex(cfg.path.with_name(cfg.path.stem + "-sync.db"))
+        self.transfers: dict[str, SyncTransfer] = {}
+        self.sync_recent: list[dict] = []   # latest changes, for the phone
+
+    def device_name(self, dev_id: str) -> str:
+        return self.cfg.data["devices"].get(dev_id, {}).get("name", dev_id)
+
+    # -- file sync ----------------------------------------------------------- #
+    def file_sync_on(self, dev_id: str) -> bool:
+        st = self.cfg.data["settings"]
+        return bool(st.get("file_sync", True)) and dev_id not in st.get("file_sync_paused", [])
+
+    def sync_peers(self, but: str) -> list[Device]:
+        return [d for i, d in self.devices.items() if i != but and d.online and self.file_sync_on(i)]
+
+    def _sync_message(self, d: Device, m: dict):
+        t = m["type"]
+        if t == "sync_status":
+            d.sync_status = m.get("status")
+        elif not self.file_sync_on(d.id):
+            return
+        elif t == "sync_hello":
+            entries = self.sync_index.all()
+            d.peer.send({"type": "sync_index", "epoch": self.sync_index.epoch, "seq": self.sync_index.seq, "entries": entries})
+            for other in self.sync_peers(d.id):   # d may have files they are waiting for
+                other.peer.send({"type": "sync_retry"})
+        elif t == "sync_put":
+            results, changes = self.sync_index.put_many(d.id, m.get("items") or [])
+            d.peer.send({"type": "sync_ack", "id": m.get("id"), "results": results})
+            if changes:
+                for other in self.sync_peers(d.id):
+                    other.peer.send({"type": "sync_update", "entries": [e for _, e in changes]})
+                name = self.device_name(d.id)
+                for what, e in changes[-20:]:
+                    self.sync_recent.insert(0, {"what": what, "path": e["path"], "from": name, "at": time.time()})
+                del self.sync_recent[20:]
+                log.info("Synced folder: %d change(s) from %s", len(changes), name)
+        elif t == "sync_have":
+            self.sync_index.have(d.id, m.get("items") or [])
+        elif t == "sync_send_fail":
+            tr = self.transfers.get(m.get("xid"))
+            if tr and tr.source == d.id and not tr.started.done():
+                tr.started.set_result("gone" if m.get("gone") else "failed")
+
+    def _agent_auth(self, req: web.Request) -> str:
+        """Device id for an agent's HTTP request (device token), or 401."""
+        scheme, _, token = req.headers.get("Authorization", "").partition(" ")
+        dev_id = self.cfg.check_device(token) if scheme == "Bearer" else None
+        if not dev_id:
+            raise web.HTTPUnauthorized(text="device token required")
+        if not self.file_sync_on(dev_id):
+            raise web.HTTPForbidden(text="file sync is off")
+        return dev_id
+
+    async def sync_get(self, req: web.Request):
+        """A computer fetches a file's current version; we relay it from one that has it."""
+        dev = self._agent_auth(req)
+        path = req.query.get("path", "")
+        try:
+            rev, offset = int(req.query["rev"]), max(0, int(req.query.get("offset", 0)))
+        except (KeyError, ValueError):
+            raise web.HTTPBadRequest()
+        entry = self.sync_index.get(path)
+        if not entry or entry["deleted"] or entry["rev"] != rev:
+            raise web.HTTPConflict(text="there is a newer version")
+        for source in self.sync_index.holders(path):
+            d = self.devices.get(source)
+            if source == dev or not d or not d.online or not self.file_sync_on(source):
+                continue
+            xid = secrets.token_hex(12)
+            tr = self.transfers[xid] = SyncTransfer(source)
+            resp = None
+            try:
+                d.peer.send({"type": "sync_send", "xid": xid, "path": path, "hash": entry["hash"], "offset": offset})
+                try:
+                    outcome = await asyncio.wait_for(tr.started, 45)
+                except asyncio.TimeoutError:
+                    continue
+                if outcome == "gone":
+                    self.sync_index.drop_holder(path, source)
+                if outcome != "ok":
+                    continue
+                resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+                resp.content_length = entry["size"] - offset     # a short transfer is then an error
+                await resp.prepare(req)
+                while (item := await asyncio.wait_for(tr.chunks.get(), 120)) is not None:
+                    if isinstance(item, Exception):
+                        raise item
+                    await resp.write(item)
+                await resp.write_eof()
+                return resp
+            except (ConnectionError, asyncio.TimeoutError) as e:
+                log.info("Transfer of %s interrupted: %r", path, e)
+                if resp is None:
+                    continue
+                if req.transport:
+                    req.transport.close()        # headers are out: break off so it's seen as incomplete
+                return resp
+            finally:
+                tr.closed = True
+                while not tr.chunks.empty():     # unblock the sender
+                    tr.chunks.get_nowait()
+                del self.transfers[xid]
+        raise web.HTTPServiceUnavailable(text="no computer with this file is online")
+
+    async def sync_put(self, req: web.Request):
+        """The computer that has the file streams it here."""
+        dev = self._agent_auth(req)
+        tr = self.transfers.get(req.match_info["xid"])
+        if not tr or tr.source != dev or tr.started.done():
+            raise web.HTTPNotFound()
+        tr.started.set_result("ok")
+        try:
+            async for chunk in req.content.iter_chunked(256 * 1024):
+                if tr.closed:
+                    raise web.HTTPGone(text="no longer needed")
+                await asyncio.wait_for(tr.chunks.put(chunk), 120)
+            await asyncio.wait_for(tr.chunks.put(None), 120)
+        except web.HTTPException:
+            raise
+        except BaseException as e:
+            if not tr.closed:
+                while tr.chunks.full():
+                    tr.chunks.get_nowait()
+                tr.chunks.put_nowait(ConnectionError(f"sender stopped: {e!r}"))
+            raise
+        return web.json_response({"ok": True})
+
+    def sync_summary(self) -> dict:
+        files, size = self.sync_index.totals()
+        st = self.cfg.data["settings"]
+        return {"on": bool(st.get("file_sync", True)), "files": files, "bytes": size, "recent": self.sync_recent[:5],
+                "computers": [{
+                    "id": i, "name": meta["name"], "paused": i in st.get("file_sync_paused", []),
+                    "online": bool((d := self.devices.get(i)) and d.online),
+                    "status": d.sync_status if d and d.online else None,
+                } for i, meta in self.cfg.data["devices"].items()]}
 
     # -- clipboard sync ---------------------------------------------------- #
     @property
@@ -412,7 +564,7 @@ class Hub:
         self.cfg.maybe_reload()
         devs = [self.device_json(i, m) for i, m in self.cfg.data["devices"].items()]
         devs.sort(key=lambda x: (not x["online"], x["name"].lower()))
-        return web.json_response({"devices": devs, "clipboard": self.clip_summary()})
+        return web.json_response({"devices": devs, "clipboard": self.clip_summary(), "filesync": self.sync_summary()})
 
     async def get_clipboard(self, req: web.Request):
         self.require(req)
@@ -467,6 +619,7 @@ class Hub:
     async def post_settings(self, req: web.Request):
         self.require(req, check_origin=True)
         body = await req.json()
+        self.cfg.maybe_reload()   # don't overwrite devices just added with the command line
         if "clipboard_sync" in body:
             on = bool(body["clipboard_sync"])
             self.cfg.data["settings"]["clipboard_sync"] = on
@@ -477,6 +630,23 @@ class Hub:
                 if d.online:
                     d.peer.send({"type": "clip_sync", "on": on})
             log.info("Clipboard sync turned %s", "on" if on else "off")
+        if "file_sync" in body or "file_sync_pause" in body:
+            before = {i: self.file_sync_on(i) for i in self.devices}
+            st = self.cfg.data["settings"]
+            if "file_sync" in body:
+                st["file_sync"] = bool(body["file_sync"])
+            if isinstance(change := body.get("file_sync_pause"), dict) and change.get("id") in self.cfg.data["devices"]:
+                paused = set(st.get("file_sync_paused", [])) - {change["id"]}
+                if change.get("paused"):
+                    paused.add(change["id"])
+                st["file_sync_paused"] = sorted(paused)
+            self.cfg.save()
+            for i, d in self.devices.items():
+                on = self.file_sync_on(i)
+                if d.online and on != before[i]:
+                    d.sync_status = None
+                    d.peer.send({"type": "sync_on", "on": on})
+                    log.info("File sync turned %s for %s", "on" if on else "off", self.device_name(i))
         return web.json_response({"ok": True, "settings": self.cfg.data["settings"]})
 
     async def thumb(self, req: web.Request):
@@ -619,6 +789,8 @@ class Hub:
                  d.info.get("os"), self.client_ip(req))
         peer.send({"type": "welcome", "name": name, "hub_version": VERSION})
         peer.send({"type": "clip_sync", "on": self.clip_sync})
+        d.sync_status = None
+        peer.send({"type": "sync_on", "on": self.file_sync_on(dev_id)})
 
         try:
             async for msg in ws:
@@ -683,7 +855,9 @@ class Hub:
         except ValueError:
             return
         t = m.get("type")
-        if t == "clip_update":
+        if isinstance(t, str) and t.startswith("sync_"):
+            self._sync_message(d, m)
+        elif t == "clip_update":
             self.share_clip(m.get("text"), d.id, self.cfg.data["devices"].get(d.id, {}).get("name", d.id))
         elif t == "to_viewer":
             v = d.viewers.get(m.get("vid"))
@@ -786,6 +960,8 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_get("/api/clipboard/image", hub.get_clipboard_image)
     app.router.add_post("/api/clipboard/image", hub.post_clipboard_image)
     app.router.add_post("/api/settings", hub.post_settings)
+    app.router.add_get("/api/sync/file", hub.sync_get)
+    app.router.add_put("/api/sync/put/{xid}", hub.sync_put)
     app.router.add_get("/ws/agent", hub.ws_agent)
     app.router.add_get("/ws/view/{id}", hub.ws_view)
 

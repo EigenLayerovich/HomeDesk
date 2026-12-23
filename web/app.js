@@ -1371,15 +1371,17 @@ async function showDash() {
 }
 function stopDash() { clearInterval(dashTimer); clearInterval(thumbTimer); dashTimer = thumbTimer = null; }
 
-let sharedClip = null;
+let sharedClip = null, fileSync = null;
 async function refreshDevices() {
   try {
     const r = await api('/api/devices');
     const j = await r.json();
     devices = j.devices;
     sharedClip = j.clipboard || null;
+    fileSync = j.filesync || null;
   } catch (_) { return; }
   renderClipCard();
+  renderSyncCard();
   const list = $('#device-list');
   $('#empty-hint').hidden = devices.length > 0;
   const online = devices.filter(d => d.online);
@@ -1503,6 +1505,76 @@ async function sendToAllComputers(text) {
   else toast(j.error || 'Sending failed');
   refreshDevices();
 }
+// --------------------------------------------------------------------------- Synced folder
+function syncState(c) {
+  const s = c.status;
+  if (c.paused) return ['Paused'];
+  if (!c.online) return ['Offline. Catches up when it is back'];
+  if (!s) return ['Starting… (if this stays, update HomeDesk on this computer)'];
+  if (s.state === 'error') return [s.error, true];
+  if (s.state === 'ok') return [s.problem_count ? 'Up to date, except for the files below' : 'Up to date'];
+  const parts = [];
+  if (s.down) parts.push(`${s.down} to receive (${fmtSize(s.down_bytes)})`);
+  if (s.up) parts.push(`${s.up} to share`);
+  if (s.state === 'waiting') return [`Waiting: ${parts.join(', ')}. No online computer has these files`];
+  return [`Syncing: ${parts.join(', ')}`];
+}
+function renderSyncCard() {
+  const f = fileSync;
+  $('#sync-card').hidden = !f || !devices.length;
+  if (!f) return;
+  const sw = $('#file-sync');
+  if (document.activeElement !== sw) sw.checked = f.on;
+  $('#sync-info').textContent = !f.on ? 'Off. Turn on to keep the "HomeDesk Sync" folder the same on all your computers.'
+    : f.files ? `${f.files} file${f.files === 1 ? '' : 's'} · ${fmtSize(f.bytes)}`
+      : 'On. Put files in "HomeDesk Sync" in your home folder on any computer and they appear on the others.';
+  const list = $('#sync-computers'), problems = $('#sync-problems'), recent = $('#sync-recent');
+  list.textContent = problems.textContent = recent.textContent = '';
+  if (!f.on) return;
+  for (const c of f.computers) {
+    const [text, bad] = syncState(c);
+    const row = document.createElement('div');
+    row.className = 'sync-row';
+    row.innerHTML = '<div class="who"><div class="name"></div><div class="state"></div></div><button class="btn small"></button>';
+    $('.name', row).textContent = c.name;
+    $('.state', row).textContent = text;
+    $('.state', row).classList.toggle('bad', !!bad);
+    const b = $('button', row);
+    b.textContent = c.paused ? 'Resume' : 'Pause';
+    b.addEventListener('click', () => { b.disabled = true; saveSetting({ file_sync_pause: { id: c.id, paused: !c.paused } }); });
+    list.appendChild(row);
+    for (const p of (c.status && c.status.problems) || []) {
+      const d = document.createElement('div');
+      d.textContent = `${c.name}: ${p.path}: ${p.msg}`;
+      problems.appendChild(d);
+    }
+    const more = c.status ? c.status.problem_count - c.status.problems.length : 0;
+    if (more > 0) problems.append(`…and ${more} more on ${c.name}`);
+  }
+  for (const r of f.recent.slice(0, 3)) {
+    const d = document.createElement('div');
+    d.textContent = `${{ added: 'New', updated: 'Changed', deleted: 'Deleted' }[r.what]}: ${r.path} · ${r.from} · ${ago(r.at)}`;
+    recent.appendChild(d);
+  }
+}
+async function saveSetting(body) {
+  try {
+    const r = await api('/api/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  } catch (err) { toast(`Couldn't save: ${err.message || err}`); }
+  await refreshDevices();
+}
+function setupFileSync() {
+  $('#file-sync').addEventListener('change', async (e) => {
+    const on = e.target.checked;
+    e.target.blur();
+    await saveSetting({ file_sync: on });
+    toast(fileSync && fileSync.on ? 'Folder sync on' : 'Folder sync off. Files stay where they are');
+  });
+}
+
 function setupClipboardSync() {
   $('#clip-sync').addEventListener('change', async (e) => {
     const on = e.target.checked;
@@ -1576,6 +1648,7 @@ async function boot() {
   setupChrome();
   Files.setup();
   setupClipboardSync();
+  setupFileSync();
   updateToolbar();
   fixViewport();
   if (window.visualViewport) {

@@ -55,7 +55,13 @@ write_plist() { # label, args...
     echo '</dict></plist>'
   } > "$plist"
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$plist"
+  # When updating, the old process needs a moment to stop before it can be started again.
+  local try
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null && break
+    [[ $try == 10 ]] && { echo "Could not start $label"; exit 1; }
+    sleep 1
+  done
   echo "Started $label"
 }
 

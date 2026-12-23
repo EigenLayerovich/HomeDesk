@@ -23,6 +23,26 @@ $Code = Join-Path $App "app"
 $Venv = Join-Path $App "venv"
 $Logs = Join-Path $App "logs"
 
+# Registering tasks that run elevated needs administrator rights: ask for them.
+$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Host "Administrator rights are needed. Please confirm the Windows prompt; setup continues in a new window."
+  Start-Process powershell -Verb RunAs -ArgumentList @("-NoExit", "-ExecutionPolicy", "Bypass",
+    "-File", "`"$PSCommandPath`"", "-Role", $Role, "-Port", $Port)
+  exit
+}
+
+# When updating: stop what is running, or its files can't be replaced and the old version keeps running.
+function Stop-HomeDesk {
+  foreach ($n in @("HomeDesk Hub", "HomeDesk Agent")) {
+    if (Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $n }
+  }
+  Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Code) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Seconds 1
+}
+
 function Find-Python {
   foreach ($c in @("py -3", "python")) {
     try {
@@ -37,6 +57,7 @@ Write-Host "== HomeDesk setup ($Role) ==" -ForegroundColor Cyan
 $py = Find-Python
 New-Item -ItemType Directory -Force -Path $App, $Logs | Out-Null
 
+Stop-HomeDesk
 Write-Host "Copying files to $Code"
 if (Test-Path $Code) { Remove-Item -Recurse -Force $Code }
 New-Item -ItemType Directory -Force -Path $Code | Out-Null

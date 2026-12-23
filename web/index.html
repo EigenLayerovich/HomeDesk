@@ -55,6 +55,18 @@
           <input type="file" id="clip-photo-input" accept="image/*" hidden>
         </div>
       </div>
+      <div id="sync-card" class="card clip-card" hidden>
+        <div class="clip-head">
+          <span class="clip-title">🔄 Synced folder</span>
+          <label class="switch" title="Keep the HomeDesk Sync folder the same on your computers">
+            <input type="checkbox" id="file-sync"><span></span>
+          </label>
+        </div>
+        <div id="sync-info" class="clip-info"></div>
+        <div id="sync-computers"></div>
+        <div id="sync-problems" class="sync-problems"></div>
+        <div id="sync-recent" class="clip-info"></div>
+      </div>
     </main>
     <p id="empty-hint" class="muted center" hidden>
       No devices registered yet. On the hub run <code>python hub.py add-device "My Mac"</code>,

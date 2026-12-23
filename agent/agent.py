@@ -59,6 +59,7 @@ from PIL import Image  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio  # noqa: E402
 import clipsync  # noqa: E402
+import filesync  # noqa: E402
 
 B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC, B_CLIP_IMG = 1, 2, 3, 4, 5, 6, 7
 DOWN_CHUNK = 256 * 1024   # file download chunk size
@@ -393,9 +394,22 @@ def safe_filename(name: str) -> str:
 # --------------------------------------------------------------------------- #
 # File browsing and downloads (computer -> phone)
 # --------------------------------------------------------------------------- #
+def sync_folder(cfg: dict | None = None) -> Path:
+    """The synced folder: HOMEDESK_SYNC_DIR, "sync_dir" in agent.json, or ~/HomeDesk Sync."""
+    if cfg is None:
+        cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
+    p = Path(os.environ.get("HOMEDESK_SYNC_DIR") or cfg.get("sync_dir") or filesync.DEFAULT_DIR).expanduser()
+    p = Path(os.path.abspath(p))
+    if p == Path.home() or p == p.parent or p in Path.home().parents:
+        sys.exit(f"Refusing to sync {p}: choose a separate folder, not your whole home folder or disk.")
+    return p
+
+
 def quick_places() -> list[dict]:
     home = Path.home()
     out = [{"name": "Home", "path": str(home)}]
+    if sync_folder().is_dir():
+        out.insert(0, {"name": "HomeDesk Sync", "path": str(sync_folder())})
     for sub in ("Desktop", "Documents", "Downloads", "Pictures"):
         if (home / sub).is_dir():
             out.append({"name": sub, "path": str(home / sub)})
@@ -811,11 +825,12 @@ class Viewer:
 # Agent connection
 # --------------------------------------------------------------------------- #
 class Agent:
-    def __init__(self, hub: str, token: str):
+    def __init__(self, hub: str, token: str, sync_dir: Path = filesync.DEFAULT_DIR):
         self.url = re.sub(r"^http", "ws", hub.rstrip("/")) + "/ws/agent"
         if not self.url.startswith("ws"):
             self.url = "wss://" + self.url
         self.token = token
+        self.ssl = make_ssl_context()
         self.screen = Screen()
         self.input: Input | None = None
         self.viewers: dict[int, Viewer] = {}
@@ -825,6 +840,9 @@ class Agent:
         self.downloads: dict[int, Download] = {}
         self.audio = audio.AudioHub(self._emit_audio, self._audio_error)
         self.clip = clipsync.ClipSync(self._announce_clip)
+        self.sync = filesync.FileSync(re.sub(r"^ws", "http", self.url)[:-len("/ws/agent")], token,
+                                      self.send_json, self.ssl, sync_dir)
+        self.name = "computer"
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # outgoing ---------------------------------------------------------- #
@@ -881,7 +899,7 @@ class Agent:
         except Exception as e:  # noqa: BLE001
             log.error("Input control unavailable (%s). View-only mode.", e)
         delay = 1
-        ctx = make_ssl_context()
+        ctx = self.ssl
         while True:
             try:
                 await self.session(ctx)
@@ -920,7 +938,8 @@ class Agent:
                 if msg.get("type") != "welcome":
                     raise PermissionError(f"Hub refused this device: {msg.get('error')}. "
                                           "Check the token (python hub.py add-device ...).")
-                log.info("Connected to hub as '%s'", msg.get("name"))
+                self.name = msg.get("name") or socket.gethostname()
+                log.info("Connected to hub as '%s'", self.name)
                 self.queue = asyncio.Queue()
                 pump = asyncio.create_task(self._pump(ws))
                 try:
@@ -938,7 +957,8 @@ class Agent:
                     self.files.clear()
                     for dl in list(self.downloads.values()):
                         dl.task.cancel()
-                    self.clip.stop()  # the hub re-enables it on reconnect
+                    self.clip.stop()  # the hub re-enables these on reconnect
+                    self.sync.stop()
                 log.info("Disconnected from hub")
 
     # incoming ------------------------------------------------------------ #
@@ -972,6 +992,13 @@ class Agent:
                 self.clip.start()
             else:
                 self.clip.stop()
+        elif t == "sync_on":
+            if m.get("on"):
+                self.sync.start(self.name)
+            else:
+                self.sync.stop()
+        elif t and t.startswith("sync_"):
+            self.sync.on_message(m)
         elif t == "clip_set":
             text = m.get("text")
             if isinstance(text, str):
@@ -1121,7 +1148,7 @@ def main(argv=None):
         check_mac_permissions()
     log.info("HomeDesk agent %s on %s, hub %s", VERSION, os_label(), hub)
     try:
-        asyncio.run(Agent(hub, token).run_forever())
+        asyncio.run(Agent(hub, token, sync_folder(cfg)).run_forever())
     except KeyboardInterrupt:
         pass
 
