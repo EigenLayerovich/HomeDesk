@@ -1,0 +1,36 @@
+name: Tests
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: "*/requirements.txt"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xclip libpulse0
+      - run: python -m pip install -q -r hub/requirements.txt -r agent/requirements.txt
+      - name: Tests
+        shell: bash
+        env:
+          HOMEDESK_TEST_CLIPBOARD: "1"
+          PYTHONUTF8: "1"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a"; fi
+          $run python -W ignore -m unittest discover -v tests
