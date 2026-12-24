@@ -2,6 +2,22 @@
 
 A small, self-hosted alternative to TeamViewer for your own computers.
 
+## Download
+
+| | |
+|---|---|
+| **Windows 10/11** | **[HomeDesk-Setup.exe](https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/HomeDesk-Setup.exe)** |
+| **Mac** | Paste the line below into Terminal |
+| **iPhone, Android** | Nothing to download: open your HomeDesk address in the browser and add it to the home screen |
+
+```bash
+/bin/bash -c "$(curl -fsSL https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/install-macos.sh)"
+```
+
+Start with the computer that is always on, then follow [Setup](#setup-about-10-minutes). All versions are under [Releases](https://github.com/EigenLayerovich/HomeDesk/releases).
+
+## What it does
+
 * Control your **Windows laptop** and your **MacBook** from an **iPhone**, an **Android** phone or any browser.
 * Use **several computers at once**: switch between them with tabs, or use **split view** to see them side by side (portrait: stacked, landscape: next to each other).
 * Works from anywhere: computers connect *out* to your hub, so a MacBook on hotel Wi-Fi or a phone hotspot needs no port forwarding.
@@ -27,6 +43,7 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 
 ## Features
 
+* **Smooth video**: when something moves (a film, scrolling, dragging a window) HomeDesk switches to H.264 video: up to 30 pictures per second, 24 with *Data saver* and 60 with *Sharp*. The quality follows your connection, so it stays fluid on a weak signal. As soon as the picture stands still you get a sharp image again. It needs HTTPS (as with Tailscale) and an up-to-date browser; otherwise pictures are sent as before. You can switch it off in Settings.
 * **Touch controls made for phones**
   * *Trackpad mode* (default): drag to move the pointer, tap = click, double-tap and hold = drag, two-finger tap or long press = right-click, two-finger drag = scroll, pinch = zoom (the view follows the pointer), three-finger tap = keyboard.
   * *Direct touch*: tap exactly where you want to click.
@@ -79,78 +96,52 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 
 ---
 
-## Setup (about 15 minutes)
+## Setup (about 10 minutes)
 
-You need **Python 3.10+** on each computer: [python.org](https://www.python.org/downloads/). On Windows, tick *"Add python.exe to PATH"*.
+### 1. The always-on computer (for example the Lenovo)
 
-### 1. On the Lenovo (hub + agent)
+Download and run **[HomeDesk-Setup.exe](https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/HomeDesk-Setup.exe)**.
 
-Copy this folder to the Lenovo, open PowerShell in it and run:
+* Windows may say *"Windows protected your PC"*, because the program isn't signed with a paid certificate. Choose **More info → Run anyway**.
+* Choose **My always-on computer**, then a name and a password. You sign in with this password on your phone.
+* It downloads its own copy of Python, so you need nothing else, and starts by itself whenever you sign in to Windows.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Role both
-```
+At the end, HomeDesk opens at <http://localhost:8765>. Keep this computer awake (**Settings → System → Power → Sleep: Never**) and signed in; see *Limitations* about the lock screen.
 
-The script (it needs administrator rights and asks for them):
-* asks for the **login password** you'll use on your phone,
-* registers the Lenovo itself as a device,
-* sets up the hub and agent to start automatically when you log in (Task Scheduler, restart on failure).
+(An always-on Mac works too: use the line for the Mac above and answer *2*.)
 
-Test it: open <http://localhost:8765> on the Lenovo.
+### 2. Your phone
 
-Recommended Windows settings for an always-on host:
-* **Settings → System → Power → Sleep: Never** (when plugged in).
-* Keep Windows logged in. See *Limitations* about the lock screen.
+Your phone reaches the computer through [Tailscale](https://tailscale.com), a private encrypted network between your devices. It is free for personal use, and nothing is exposed to the public internet.
 
-### 2. Make the hub reachable from anywhere: Tailscale (recommended)
-
-[Tailscale](https://tailscale.com) is free for personal use and creates a private encrypted network between your devices. Nothing is exposed to the public internet.
-
-1. Install Tailscale on the **Lenovo, the MacBook, your iPhone and/or Android phone**, and sign in to the same account on all of them.
-2. On the Lenovo (PowerShell or cmd):
+1. Install Tailscale on the always-on computer, on your phone and on your other computers. Sign in with the same account everywhere.
+2. On the always-on computer, open PowerShell (on a Mac: Terminal) and run this. It shows your HomeDesk address, like `https://lenovo.tail1234.ts.net`:
    ```
    tailscale serve --bg 8765
    ```
-   This gives you an HTTPS address like `https://lenovo.tail1234.ts.net`. `tailscale serve status` shows it.
-3. That address is your **hub URL** from now on.
+3. Open that address on your phone and sign in.
+   * **iPhone**: in Safari, Share → **Add to Home Screen**.
+   * **Android**: in Chrome, ⋮ → **Install app** / *Add to Home screen*.
 
 <details>
-<summary>Alternatives: Cloudflare Tunnel or a VPS</summary>
+<summary>Alternatives to Tailscale: Cloudflare Tunnel or your own server</summary>
 
 * **Cloudflare Tunnel** (needs a domain on Cloudflare): `cloudflared tunnel --url http://localhost:8765` or a named tunnel to `desk.yourdomain.com`. For extra protection put *Cloudflare Access* in front of it. If logins fail with "bad origin", start the hub with `--allow-origin https://desk.yourdomain.com`.
 * **Your own server / port forwarding**: run the hub behind Caddy (`reverse_proxy localhost:8765` gives automatic Let's Encrypt HTTPS), or give the hub a certificate directly with `hub.py run --cert fullchain.pem --key privkey.pem`. Behind a reverse proxy add `--trust-proxy` so the login rate limit sees real client IPs.
 </details>
 
-### 3. On the MacBook (agent)
+### 3. The other computers (for example the MacBook)
 
-First, on the **Lenovo**, register the Mac and copy the token it prints:
+1. Install Tailscale on it, if you haven't yet.
+2. Open your HomeDesk address on it, or on your phone, and choose **Add or remove a computer**. Enter a name and create a **connection code**.
+3. **Mac**: paste the line from *Download* into Terminal, answer *1* and paste the code. **Windows**: run HomeDesk-Setup.exe, choose **Another computer** and paste the code.
 
-```powershell
-& "$env:LOCALAPPDATA\HomeDesk\venv\Scripts\python.exe" "$env:LOCALAPPDATA\HomeDesk\app\hub\hub.py" add-device "MacBook"
-```
+On a Mac, macOS then needs your permission for two things. Switch on **python3.12** in both places:
 
-Then on the **Mac**, in Terminal, from this folder:
+* **System Settings → Privacy & Security → Screen & System Audio Recording**
+* **System Settings → Privacy & Security → Accessibility**
 
-```bash
-bash scripts/install-macos.sh
-```
-
-Enter the hub URL (for example `https://lenovo.tail1234.ts.net`) and the token. Then grant the two permissions macOS asks for:
-
-* **System Settings → Privacy & Security → Screen & System Audio Recording** → enable *python*.
-* **System Settings → Privacy & Security → Accessibility** → enable *python*.
-
-If *python* isn't listed, the installer prints the exact file to add with the **+** button. Sound streaming uses the same Screen Recording permission (macOS 13 or newer). On older macOS you can install the free [BlackHole](https://existential.audio/blackhole/) virtual audio device and send the Mac's output to it; the agent picks it up automatically. Afterwards, restart the agent:
-
-```bash
-launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
-```
-
-### 4. On your phone
-
-* **iPhone**: open the hub URL in **Safari** → Share → **Add to Home Screen**. HomeDesk then opens full-screen like a normal app.
-* **Android**: open the hub URL in **Chrome** → ⋮ → **Install app** / *Add to Home screen*.
-* Sign in with the password from step 1. Your computers appear with live previews. Tap one to control it, or tap **Control all** for split view.
+If it isn't listed, the installer shows the file to add with the **+** button. Then restart HomeDesk with the line it shows. Sound uses the same permission (macOS 13 or newer). On older macOS you can install the free [BlackHole](https://existential.audio/blackhole/) virtual audio device and send the Mac's output to it.
 
 ---
 
@@ -177,19 +168,25 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Save mobile data | Settings → *Data saver* |
 | Control the Lenovo from the MacBook | Open the hub URL in a browser on the Mac. Mouse and keyboard pass straight through |
 
-## Managing devices
+## Updating and removing
 
-Run on the hub computer (on Windows use the venv python shown above):
+* **Update**: run the new HomeDesk-Setup.exe, or paste the line for the Mac again. Nothing is asked, and settings and files are kept. Update the always-on computer first.
+* **Remove on Windows**: Settings → Apps → Installed apps → HomeDesk → Uninstall.
+* **Remove on a Mac**:
+  ```bash
+  /bin/bash -c "$(curl -fsSL https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/install-macos.sh)" -- --uninstall
+  ```
+* Your settings (`.homedesk` in your home folder) and the *HomeDesk Sync* folder are kept. Delete them yourself if you no longer need them.
+* **Lost phone?** Change the password on the always-on computer; that also signs out every browser. On Windows:
+  ```powershell
+  & "$env:ProgramFiles\HomeDesk\venv\Scripts\python.exe" "$env:ProgramFiles\HomeDesk\app\hub\hub.py" set-password
+  ```
+  On a Mac:
+  ```bash
+  cd ~/Library/Application\ Support/HomeDesk && venv/bin/python app/hub/hub.py set-password
+  ```
 
-```bash
-python hub.py add-device "Name"     # register a computer, prints its token
-python hub.py list-devices
-python hub.py remove-device ID      # revoke (it disconnects within seconds)
-python hub.py set-password
-python hub.py logout-all
-```
-
-**Updating:** get the new code and run the same installer again on each computer. Settings, devices and files are kept. Update the hub computer first.
+## For developers
 
 Config and logs:
 * Hub config: `~/.homedesk/hub.json`. Index of the synced folder: `~/.homedesk/hub-sync.db`. Agent config: `~/.homedesk/agent.json`.
@@ -198,35 +195,26 @@ Config and logs:
 Run things by hand (useful for troubleshooting):
 
 ```bash
-pip install -r hub/requirements.txt -r agent/requirements.txt
+pip install -r hub/requirements.txt -r agent/requirements.txt -r agent/requirements-media.txt -c constraints.txt
 python hub/hub.py init && python hub/hub.py run
 python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
 ```
 
-Run the tests for the synced folder and for copying files (they use temporary folders and don't touch your clipboard):
+Run the tests (they use temporary folders and don't touch your clipboard):
 
 ```bash
 python -m unittest discover tests
 ```
 
-**Linux hosts (X11)** work too (sound via PulseAudio/PipeWire): `pip install -r agent/requirements.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
+**Releases**: raise `VERSION` in `hub/hub.py` and `agent/agent.py`, then push a tag such as `v1.1.0`. GitHub builds the installer, tries installing, using, updating and removing it on Windows and macOS, and publishes it.
 
-## Uninstall
-
-* **Windows**: delete the *HomeDesk Hub* and *HomeDesk Agent* tasks in Task Scheduler, then delete `%LOCALAPPDATA%\HomeDesk` and `%USERPROFILE%\.homedesk`.
-* **macOS**:
-  ```bash
-  launchctl bootout gui/$(id -u)/com.homedesk.agent
-  ```
-  ```bash
-  rm -rf ~/Library/LaunchAgents/com.homedesk.* ~/Library/Application\ Support/HomeDesk ~/.homedesk
-  ```
+**Linux hosts (X11)** work too (sound via PulseAudio/PipeWire): `pip install -r agent/requirements.txt -r agent/requirements-media.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
 
 ## Limitations (honest list)
 
 * **Windows lock screen, UAC prompts and Ctrl+Alt+Del** run on Windows' "secure desktop", which a normal program can't see or control. While the Lenovo is locked you'll see a black screen. For a home machine, set *Settings → Accounts → Sign-in options → "If you've been away…" → Never* and don't press Win+L. Logging in after a reboot needs to happen at the machine, or you can enable Windows auto-login (`netplwiz`).
 * **Sleeping computers can't be reached.** A MacBook with its lid closed (not on external power and display) is asleep.
-* **Screen streaming uses JPEG patches, not a video codec.** It's excellent for normal desktop work, but full-screen video plays back choppily. Sound is streamed separately and stays smooth.
+* **Protected video** (Netflix and similar, in most browsers) shows as a black rectangle: Windows and macOS don't let any program capture it.
 * **The microphone needs HTTPS.** Browsers only allow microphone access on secure pages, so open the hub through Tailscale serve, Cloudflare Tunnel or your own certificate. Plain `http://192.168.x.x` on your home Wi-Fi won't work for the mic (everything else does).
 * Sound and microphone follow the computer you're looking at. In split view, the active pane gets both.
 * The **⇪ share button** loads the file into the phone's memory first, so it's offered for files up to 200 MB. Larger files use a normal download.
