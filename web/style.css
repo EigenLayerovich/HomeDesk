@@ -205,3 +205,13 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
   text-align: left; padding: 9px 10px; overflow-wrap: anywhere; cursor: pointer; }
 .clip-files button:first-child { border-top: 0; }
 .clip-files button:disabled { color: var(--muted); cursor: default; }
+
+/* add a computer */
+.add-card { appearance: none; font: inherit; color: var(--muted); padding: 18px; cursor: pointer; border-style: dashed; background: transparent; }
+.steps { margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.5; }
+.steps li + li { margin-top: 6px; }
+a { color: var(--accent); }
+#sheet-add input[type=text], #sheet-add textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font: inherit; font-size: 16px; }
+#sheet-add textarea { font: 14px/1.4 ui-monospace, Menlo, Consolas, monospace; word-break: break-all; resize: none; }
+#add-result { display: flex; flex-direction: column; gap: 8px; }

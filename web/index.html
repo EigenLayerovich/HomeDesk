@@ -70,11 +70,17 @@
         <div id="sync-problems" class="sync-problems"></div>
         <div id="sync-recent" class="clip-info"></div>
       </div>
+      <div id="phone-hint" class="card clip-card" hidden>
+        <span class="clip-title">📱 Use it on your phone and other computers</span>
+        <ol class="steps">
+          <li>Install <a href="https://tailscale.com/download" target="_blank" rel="noreferrer">Tailscale</a> (free) on this computer
+            and on your phone, and sign in with the same account.</li>
+          <li>On this computer, open a terminal (Windows: PowerShell) and run <code id="serve-cmd"></code></li>
+          <li>Open the <code>https://…ts.net</code> address it shows on your phone, sign in, and choose “Add to Home Screen”.</li>
+        </ol>
+      </div>
+      <button id="btn-add" class="card add-card">＋ Add or remove a computer</button>
     </main>
-    <p id="empty-hint" class="muted center" hidden>
-      No devices registered yet. On the hub run <code>python hub.py add-device "My Mac"</code>,
-      then start the agent on that computer with the token it prints.
-    </p>
   </section>
 
   <!-- Remote sessions -->
@@ -132,6 +138,30 @@
       three-finger tap = keyboard.<br>
       <b>Direct touch:</b> tap where you want to click · drag = drag · long press = right-click.
     </div>
+    <button class="btn" data-close>Done</button>
+  </div>
+
+  <div id="sheet-add" class="sheet" hidden>
+    <h3>Add a computer</h3>
+    <form id="add-form" class="btn-row">
+      <input type="text" id="add-name" maxlength="60" placeholder="Name, e.g. MacBook" autocomplete="off" required>
+      <button class="btn primary" type="submit">Create connection code</button>
+    </form>
+    <p id="add-local" class="error" hidden>You opened HomeDesk on the hub itself. A code made here only works on this
+      computer. For another one, open HomeDesk through its https address first.</p>
+    <div id="add-result" hidden>
+      <label class="row-label">Connection code (shown only now, works for one computer)</label>
+      <textarea id="add-code" rows="3" readonly></textarea>
+      <button class="btn" id="add-copy">Copy code</button>
+      <p class="help"><b>Windows:</b> download
+        <a href="https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/HomeDesk-Setup.exe">HomeDesk-Setup.exe</a>
+        on that computer, choose “Another computer” and paste the code.</p>
+      <p class="help"><b>Mac:</b> open Terminal on it, paste this line, and then the code:</p>
+      <textarea id="add-mac" rows="3" readonly></textarea>
+      <button class="btn" id="add-copy-mac">Copy line for the Mac</button>
+    </div>
+    <h3>Your computers</h3>
+    <div id="add-list"></div>
     <button class="btn" data-close>Done</button>
   </div>
 

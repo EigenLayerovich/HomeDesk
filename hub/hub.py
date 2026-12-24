@@ -35,7 +35,7 @@ from aiohttp import WSMsgType, web
 
 from syncindex import SyncIndex
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 log = logging.getLogger("hub")
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -653,6 +653,28 @@ class Hub:
         devs.sort(key=lambda x: (not x["online"], x["name"].lower()))
         return web.json_response({"devices": devs, "clipboard": self.clip_summary(), "filesync": self.sync_summary()})
 
+    async def post_device(self, req: web.Request):
+        """"Add a computer" in the app: returns the token for its connection code (shown once)."""
+        self.require(req, check_origin=True)
+        name = " ".join(str((await req.json()).get("name") or "").split())[:60]
+        if not name:
+            return web.json_response({"ok": False, "error": "Please enter a name."}, status=400)
+        self.cfg.maybe_reload()
+        token = self.cfg.add_device(name)
+        self.cfg.save()
+        log.info("Computer added: %s", name)
+        return web.json_response({"ok": True, "token": token})
+
+    async def delete_device(self, req: web.Request):
+        self.require(req, check_origin=True)
+        self.cfg.maybe_reload()
+        dev = self.cfg.data["devices"].pop(req.match_info["id"], None)
+        if not dev:
+            raise web.HTTPNotFound()
+        self.cfg.save()              # watch_config() disconnects it within seconds
+        log.info("Computer removed: %s", dev["name"])
+        return web.json_response({"ok": True})
+
     async def get_clipboard(self, req: web.Request):
         self.require(req)
         return web.json_response(dict(self.clip_summary(), text=self.clip.get("text", "")),
@@ -1043,6 +1065,8 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_post("/api/login", hub.login)
     app.router.add_post("/api/logout", hub.logout)
     app.router.add_get("/api/devices", hub.list_devices)
+    app.router.add_post("/api/devices", hub.post_device)
+    app.router.add_delete("/api/devices/{id}", hub.delete_device)
     app.router.add_get("/api/devices/{id}/thumb", hub.thumb)
     app.router.add_post("/api/devices/{id}/upload", hub.upload)
     app.router.add_get("/api/devices/{id}/download", hub.download)

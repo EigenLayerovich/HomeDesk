@@ -1506,7 +1506,10 @@ async function refreshDevices() {
   renderClipCard();
   renderSyncCard();
   const list = $('#device-list');
-  $('#empty-hint').hidden = devices.length > 0;
+  const onHub = ['localhost', '127.0.0.1'].includes(location.hostname);
+  $('#phone-hint').hidden = !onHub;
+  $('#serve-cmd').textContent = `tailscale serve --bg ${location.port || 80}`;
+  if (openSheetId === 'sheet-add') renderAddList();
   const online = devices.filter(d => d.online);
   $('#btn-control-all').hidden = online.length < 2;
   const seen = new Set();
@@ -1526,7 +1529,7 @@ async function refreshDevices() {
         App.open(dev);
         showSession();
       });
-      list.appendChild(card);
+      list.insertBefore(card, $('#phone-hint'));
     }
     card.classList.toggle('offline', !d.online);
     $('.dot', card).classList.toggle('on', d.online);
@@ -1661,6 +1664,57 @@ async function sendToAllComputers(text) {
   else toast(j.error || 'Sending failed');
   refreshDevices();
 }
+// --------------------------------------------------------------------------- Add or remove a computer
+const MAC_INSTALL = '/bin/bash -c "$(curl -fsSL https://github.com/EigenLayerovich/HomeDesk/releases/latest/download/install-macos.sh)"';
+function renderAddList() {
+  const list = $('#add-list');
+  list.textContent = devices.length ? '' : 'None yet.';
+  for (const d of devices) {
+    const row = document.createElement('div');
+    row.className = 'sync-row';
+    row.innerHTML = '<div class="who"><div class="name"></div><div class="state"></div></div><button class="btn small">Remove</button>';
+    $('.name', row).textContent = d.name;
+    $('.state', row).textContent = d.online ? 'Online' : d.last_seen ? `Offline · last seen ${ago(d.last_seen)}` : 'Not connected yet';
+    $('button', row).addEventListener('click', async () => {
+      if (!confirm(`Remove ${d.name}? It can no longer connect. Its files and settings stay on it.`)) return;
+      App.closeSession(d.id);
+      await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+      await refreshDevices();
+    });
+    list.appendChild(row);
+  }
+}
+async function copyFrom(field) {
+  try { await navigator.clipboard.writeText(field.value); }
+  catch (_) { field.select(); document.execCommand('copy'); }
+  toast('Copied');
+}
+function setupAddComputer() {
+  $('#add-mac').value = MAC_INSTALL;
+  $('#btn-add').addEventListener('click', () => {
+    $('#add-result').hidden = true;
+    $('#add-code').value = $('#add-name').value = '';
+    $('#add-local').hidden = !['localhost', '127.0.0.1'].includes(location.hostname);
+    renderAddList();
+    openSheet('sheet-add');
+  });
+  $('#add-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await api('/api/devices', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#add-name').value }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) { toast(j.error || 'That did not work'); return; }
+    $('#add-code').value = `${location.origin}#${j.token}`;
+    $('#add-result').hidden = false;
+    $('#add-name').value = '';
+    $('#add-name').blur();
+    refreshDevices();
+  });
+  $('#add-copy').addEventListener('click', () => copyFrom($('#add-code')));
+  $('#add-copy-mac').addEventListener('click', () => copyFrom($('#add-mac')));
+}
+
 // --------------------------------------------------------------------------- Synced folder
 function syncState(c) {
   const s = c.status;
@@ -1814,6 +1868,7 @@ async function boot() {
   Files.setup();
   setupClipboardSync();
   setupFileSync();
+  setupAddComputer();
   updateToolbar();
   fixViewport();
   if (window.visualViewport) {

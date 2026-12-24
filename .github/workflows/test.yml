@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-15, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -22,10 +22,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: "*/requirements.txt"
+          cache-dependency-path: "**/requirements*.txt"
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xclip libpulse0
-      - run: python -m pip install -q -r hub/requirements.txt -r agent/requirements.txt
+      - run: python -m pip install -q -r hub/requirements.txt -r agent/requirements.txt -r agent/requirements-media.txt -c constraints.txt
       - name: Tests
         shell: bash
         env:

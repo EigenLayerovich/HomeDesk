@@ -1,0 +1,14 @@
+# Versions the installers use: the ones the tests ran with.
+aiohttp==3.14.5
+av==19.1.0
+certifi==2026.10.18
+mss==10.2.0
+numpy==2.5.3
+pillow==13.0.0.post1
+pynput==1.8.2
+pyperclip==1.11.0
+soundcard==0.4.6
+pyobjc-core==13.1
+pyobjc-framework-cocoa==13.1
+pyobjc-framework-screencapturekit==13.1
+pyobjc-framework-coremedia==13.1

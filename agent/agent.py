@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 log = logging.getLogger("agent")
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
@@ -1251,10 +1251,17 @@ def check_mac_permissions():
         log.debug("accessibility check skipped: %r", e)
 
 
+def parse_code(code: str) -> tuple[str, str] | None:
+    """A connection code from "Add a computer" in the app: <hub address>#<device token>."""
+    m = re.fullmatch(r"(https?://[^\s#/]+)/?#([0-9a-f]{8}\.[\w-]{20,})", re.sub(r"\s+", "", code))
+    return (m[1], m[2]) if m else None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="HomeDesk agent")
     ap.add_argument("cmd", nargs="?", choices=["run", "setup"], default="run")
     ap.add_argument("--hub", help="hub URL, e.g. https://lenovo.tailnet.ts.net")
+    ap.add_argument("--code", help="connection code from 'Add a computer' in the app (for setup)")
     ap.add_argument("--token", help="device token from 'hub.py add-device'")
     ap.add_argument("--log", help="write the log to this file instead of the console")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -1270,8 +1277,15 @@ def main(argv=None):
     cfg = json.loads(CONFIG.read_text("utf-8")) if CONFIG.exists() else {}
 
     if args.cmd == "setup":
-        cfg["hub"] = args.hub or input(f"Hub URL [{cfg.get('hub', '')}]: ").strip() or cfg.get("hub")
-        cfg["token"] = args.token or input("Device token: ").strip() or cfg.get("token")
+        if args.hub and args.token:
+            cfg["hub"], cfg["token"] = args.hub, args.token
+        else:
+            given = args.code or os.environ.get("HOMEDESK_CODE")
+            while not (parsed := parse_code(given or input("Connection code: "))):
+                print("That isn't a complete connection code. It looks like https://...#1a2b3c4d.xxxxxxxx")
+                if given:
+                    sys.exit(1)
+            cfg["hub"], cfg["token"] = parsed
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps(cfg, indent=2), "utf-8")
         try:

@@ -1,0 +1,5 @@
+# Sound, microphone and smooth video. HomeDesk works without them (pictures only, no sound).
+av>=12
+soundcard>=0.4.4
+pyobjc-framework-ScreenCaptureKit>=10 ; sys_platform == "darwin"
+pyobjc-framework-CoreMedia>=10 ; sys_platform == "darwin"

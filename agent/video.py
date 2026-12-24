@@ -80,6 +80,7 @@ class RateControl:
         self.delays: deque[tuple[float, float]] = deque()
         self.queueing = 0.0
         self.changed = 0.0
+        self.held_back = 0.0             # when we last had to skip a frame
 
     @property
     def base(self) -> float:
@@ -89,17 +90,20 @@ class RateControl:
         """`delay`: from sending a frame until the phone has shown it."""
         now = time.monotonic()
         self.delays.append((now, delay))
-        while now - self.delays[0][0] > 10:
+        while now - self.delays[0][0] > 30:
             self.delays.popleft()
         self.queueing += 0.3 * (delay - self.base - self.queueing)
         if self.queueing > 0.12 and now - self.changed > 0.5:
             self.bitrate, self.changed = max(MIN_BITRATE, int(self.bitrate * 0.7)), now
-        elif self.queueing < 0.04 and now - self.changed > 0.5:
+        elif self.queueing < 0.04 and now - self.changed > 0.5 and now - self.held_back > 1:
             self.bitrate, self.changed = min(self.top, int(self.bitrate * 1.12)), now
 
     def may_send(self, waiting: int, oldest: float) -> bool:
         """`waiting`: frames under way, `oldest`: how long the first of them has been."""
-        return waiting < 2 or (waiting < 20 and oldest < self.base + 0.25)
+        ok = waiting < 2 or (waiting < 20 and oldest < self.base + 0.25)
+        if not ok:
+            self.held_back = time.monotonic()
+        return ok
 
 
 class VideoEncoder:

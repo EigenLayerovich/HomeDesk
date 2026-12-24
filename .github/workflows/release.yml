@@ -1,0 +1,128 @@
+# Builds the downloads and tries them out on real machines. A tag like v1.1.0 also publishes them.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+    branches: [release-setup]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version in the program
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "VERSION = \"$v\"" hub/hub.py && grep -qx "VERSION = \"$v\"" agent/agent.py
+      - run: |
+          mkdir dist
+          git archive --prefix=HomeDesk/ -o dist/HomeDesk.tar.gz HEAD agent hub web scripts packaging tests constraints.txt README.md
+          cp scripts/install-macos.sh dist/
+      - uses: actions/upload-artifact@v4
+        with: { name: package, path: dist }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HomeDesk-Setup.exe
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path hub/hub.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /Q "/DVersion=$version" packaging\windows\HomeDesk.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Get-Item dist\HomeDesk-Setup.exe
+      - name: Install it
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllLines("$pwd\answers.txt", @("both", "Büro-PC", "smoke-test-pässword", ""))
+          $p = Start-Process dist\HomeDesk-Setup.exe -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/ANSWERS=$pwd\answers.txt"
+          Get-Content "$env:LOCALAPPDATA\HomeDesk\logs\setup.log"
+          if ($p.ExitCode) { throw "Setup exit code $($p.ExitCode)" }
+          if (Test-Path answers.txt) { throw "the file with the password was left behind" }
+      - name: Use it
+        shell: pwsh
+        env: { PYTHONUTF8: "1" }
+        run: |
+          & "$env:ProgramFiles\HomeDesk\venv\Scripts\python.exe" tests\smoke.py "smoke-test-pässword"
+          $code = $LASTEXITCODE
+          Get-Content "$env:LOCALAPPDATA\HomeDesk\logs\hub.log", "$env:LOCALAPPDATA\HomeDesk\logs\agent.log"
+          Get-ScheduledTask "HomeDesk*" | Select-Object TaskName, State, @{n="Level";e={$_.Principal.RunLevel}} | Format-Table
+          exit $code
+      - name: How fast are screen capture and video here?
+        shell: pwsh
+        continue-on-error: true
+        run: '& "$env:ProgramFiles\HomeDesk\venv\Scripts\python.exe" tests\speed.py'
+      - name: Update it (asks nothing, keeps everything)
+        shell: pwsh
+        env: { PYTHONUTF8: "1" }
+        run: |
+          $p = Start-Process dist\HomeDesk-Setup.exe -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES"
+          Get-Content "$env:LOCALAPPDATA\HomeDesk\logs\setup.log"
+          if ($p.ExitCode) { throw "Setup exit code $($p.ExitCode)" }
+          & "$env:ProgramFiles\HomeDesk\venv\Scripts\python.exe" tests\smoke.py "smoke-test-pässword"
+          exit $LASTEXITCODE
+      - name: Remove it
+        shell: pwsh
+        run: |
+          $u = Get-ChildItem "$env:ProgramFiles\HomeDesk\unins*.exe" | Select-Object -First 1
+          Start-Process $u.FullName -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES"
+          Start-Sleep 5
+          if (Get-ScheduledTask "HomeDesk*" -ErrorAction SilentlyContinue) { throw "tasks left behind" }
+          if (Test-Path "$env:ProgramFiles\HomeDesk\venv") { throw "program left behind" }
+          if (-not (Test-Path "$env:USERPROFILE\.homedesk\hub.json")) { throw "settings should have been kept" }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/HomeDesk-Setup.exe }
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-14] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: bash scripts/install-macos.sh
+        env: { HOMEDESK_ROLE: both, HOMEDESK_NAME: "Test Mac", HOMEDESK_PASSWORD: smoke-test-password }
+      - name: Use it
+        run: |
+          code=0
+          "$HOME/Library/Application Support/HomeDesk/venv/bin/python" tests/smoke.py smoke-test-password || code=$?
+          tail -n 40 ~/Library/Logs/HomeDesk/*
+          exit $code
+      - name: How fast are screen capture and video here?
+        continue-on-error: true
+        run: '"$HOME/Library/Application Support/HomeDesk/venv/bin/python" tests/speed.py'
+      - name: Tests, including the real clipboard
+        env: { HOMEDESK_TEST_CLIPBOARD: "1" }
+        run: '"$HOME/Library/Application Support/HomeDesk/venv/bin/python" -W ignore -m unittest discover -v tests'
+      - name: Update and remove
+        run: |
+          bash scripts/install-macos.sh
+          "$HOME/Library/Application Support/HomeDesk/venv/bin/python" tests/smoke.py smoke-test-password
+          bash scripts/install-macos.sh --uninstall
+          test ! -e "$HOME/Library/Application Support/HomeDesk" && test -e ~/.homedesk/hub.json
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [package, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - run: |
+          cd dist && sha256sum HomeDesk-Setup.exe HomeDesk.tar.gz install-macos.sh > SHA256SUMS.txt && cat SHA256SUMS.txt && cd ..
+          gh release create "$GITHUB_REF_NAME" dist/HomeDesk-Setup.exe dist/HomeDesk.tar.gz dist/install-macos.sh dist/SHA256SUMS.txt \
+            --title "HomeDesk ${GITHUB_REF_NAME#v}" --notes-file packaging/release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
