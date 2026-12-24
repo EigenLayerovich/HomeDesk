@@ -852,7 +852,7 @@ function onAction(act) {
         sharedClip = j.clipboard || null;
         const on = !!(sharedClip && sharedClip.sync);
         $('#clip-all').disabled = !on;
-        $('#clip-shared').disabled = !on || (!sharedClip.length && sharedClip.kind !== 'image');
+        $('#clip-shared').disabled = !on || (!sharedClip.length && !['image', 'files'].includes(sharedClip.kind));
         $('#clip-sync-help').textContent = on
           ? 'Clipboard sync is on: anything you copy on one computer is ready to paste on the others.'
           : 'Tip: turn on clipboard sync on the device list to share copies between computers automatically.';
@@ -1435,10 +1435,43 @@ function renderClipCard() {
     img.src = `/api/clipboard/image?h=${encodeURIComponent(c.hash)}`;
   }
   const where = c.from === 'phone' ? 'this phone' : c.from;
+  const isFiles = c.sync && c.kind === 'files';
+  $('#clip-dash-copy').hidden = isFiles;
+  renderCopiedFiles(isFiles ? c : null);
   $('#clip-info').textContent = !c.sync ? 'Off. Turn on to copy on one computer and paste on the others.'
+    : isFiles ? `${c.count} item${c.count === 1 ? '' : 's'} copied on ${where} · ${ago(c.at)}${c.error ? '' : ` · ${fmtSize(c.size)}`}`
     : isImg ? `Image ${c.w ? `${c.w}×${c.h} ` : ''}copied on ${where} · ${ago(c.at)} · ${fmtSize(c.size)}`
       : c.length ? `Last copied on ${where} · ${ago(c.at)} · ${c.length} characters`
-        : 'On. Copy text or an image on any computer and it is ready to paste on the others.';
+        : 'On. Copy text, images or files on any computer and it is ready to paste on the others.';
+}
+// Files copied in Finder/Explorer: tap one to save it on the phone; below, which computers can paste them.
+function renderCopiedFiles(c) {
+  const list = $('#clip-files'), state = $('#clip-files-state');
+  list.hidden = state.hidden = !c;
+  $('#clip-files-send').hidden = !c || !c.held;
+  if (!c) return;
+  const key = JSON.stringify([c.id, c.source_online, c.error]);
+  if (list.dataset.key !== key) {                    // keep the scroll position between refreshes
+    list.dataset.key = key;
+    list.textContent = '';
+    for (const t of c.top) {
+      const b = document.createElement('button');
+      b.textContent = `${t.dir ? '📁' : '📄'} ${t.name}`;
+      b.disabled = !c.source_online || !t.path;
+      b.title = 'Save on this phone';
+      b.addEventListener('click', () => Files.download(
+        `/api/devices/${encodeURIComponent(c.source)}/download?path=${encodeURIComponent(t.path)}${t.dir ? '&zip=1' : ''}`,
+        t.name + (t.dir ? '.zip' : '')));
+      list.appendChild(b);
+    }
+    if (c.count > c.top.length) list.append(`…and ${c.count - c.top.length} more`);
+  }
+  const say = (s) => (!s.online && s.state !== 'ready' ? 'offline'
+    : { offered: 'waiting', loading: `receiving ${Math.floor(100 * (s.done || 0) / Math.max(1, c.size))}%`,
+      ready: 'ready to paste', skipped: 'not replaced, something else was copied there', failed: `failed: ${s.msg}` }[s.state]);
+  state.textContent = c.error ? `Not shared: ${c.error}`
+    : c.held ? 'Not sent automatically because it is large. If you want to paste it on another computer:'
+      : c.states.length ? c.states.map(s => `${s.name}: ${say(s)}`).join(' · ') : 'No other computer is online';
 }
 // Clipboard images must be PNG; convert anything else (JPEG, HEIC, WebP...) with a canvas.
 async function toPngBlob(blob, maxSide = 0) {
@@ -1508,7 +1541,7 @@ async function sendToAllComputers(text) {
 // --------------------------------------------------------------------------- Synced folder
 function syncState(c) {
   const s = c.status;
-  if (c.paused) return ['Paused'];
+  if (c.paused) return ['Paused, also for copied files'];
   if (!c.online) return ['Offline. Catches up when it is back'];
   if (!s) return ['Starting… (if this stays, update HomeDesk on this computer)'];
   if (s.state === 'error') return [s.error, true];
@@ -1600,6 +1633,14 @@ function setupClipboardSync() {
     if (!text) text = prompt('Text to put on all computers\' clipboards:') || '';
     sendToAllComputers(text);
   });
+  $('#clip-files-send').addEventListener('click', async () => {
+    const r = await api('/api/clipboard/files', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sharedClip.id }),
+    });
+    const j = await r.json().catch(() => ({}));
+    toast(!j.ok ? j.error || 'Sending failed' : j.computers ? 'Sending…' : 'No other computer is online');
+    refreshDevices();
+  });
   $('#clip-dash-photo').addEventListener('click', () => $('#clip-photo-input').click());
   $('#clip-photo-input').addEventListener('change', async (e) => {
     const f = e.target.files[0];
@@ -1614,6 +1655,7 @@ function setupClipboardSync() {
       toast('The shared clipboard holds an image. It is already on every computer: just paste');
       return;
     }
+    if (sharedClip && sharedClip.kind === 'files') { toast('The shared clipboard holds files. See the device list'); return; }
     try { $('#clip-text').value = await fullSharedClip(); } catch (_) { /* ignore */ }
     if (!$('#clip-text').value) toast('The shared clipboard is empty');
   });

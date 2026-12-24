@@ -58,6 +58,7 @@ from PIL import Image  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio  # noqa: E402
+import clipfiles  # noqa: E402
 import clipsync  # noqa: E402
 import filesync  # noqa: E402
 
@@ -840,8 +841,9 @@ class Agent:
         self.downloads: dict[int, Download] = {}
         self.audio = audio.AudioHub(self._emit_audio, self._audio_error)
         self.clip = clipsync.ClipSync(self._announce_clip)
-        self.sync = filesync.FileSync(re.sub(r"^ws", "http", self.url)[:-len("/ws/agent")], token,
-                                      self.send_json, self.ssl, sync_dir)
+        hub_http = re.sub(r"^ws", "http", self.url)[:-len("/ws/agent")]
+        self.sync = filesync.FileSync(hub_http, token, self.send_json, self.ssl, sync_dir)
+        self.clipfiles = clipfiles.ClipFiles(hub_http, token, self.send_json, self.ssl, self.clip)
         self.name = "computer"
         self.loop: asyncio.AbstractEventLoop | None = None
 
@@ -869,6 +871,10 @@ class Agent:
 
     def _announce_clip(self, kind: str, payload):
         """Watcher thread: this computer's clipboard has new content; share it via the hub."""
+        if kind == "files":
+            self.loop.call_soon_threadsafe(self.clipfiles.copied, payload)
+            return
+        self.loop.call_soon_threadsafe(self.clipfiles.superseded)
         if kind == "text":
             self.loop.call_soon_threadsafe(self.send_json, {"type": "clip_update", "text": payload})
         else:
@@ -959,6 +965,7 @@ class Agent:
                         dl.task.cancel()
                     self.clip.stop()  # the hub re-enables these on reconnect
                     self.sync.stop()
+                    self.clipfiles.stop()
                 log.info("Disconnected from hub")
 
     # incoming ------------------------------------------------------------ #
@@ -992,6 +999,8 @@ class Agent:
                 self.clip.start()
             else:
                 self.clip.stop()
+        elif t in ("clip_files_offer", "clip_files_send"):
+            self.clipfiles.on_message(m)
         elif t == "sync_on":
             if m.get("on"):
                 self.sync.start(self.name)
@@ -1001,6 +1010,7 @@ class Agent:
             self.sync.on_message(m)
         elif t == "clip_set":
             text = m.get("text")
+            self.clipfiles.superseded()
             if isinstance(text, str):
                 fut = self.loop.run_in_executor(None, self.clip.apply, text)
                 fut.add_done_callback(lambda f: f.exception() and log.warning(
@@ -1020,6 +1030,7 @@ class Agent:
         if len(data) >= 5 and data[0] == B_CLIP_IMG:
             hlen = struct.unpack_from(">I", data, 1)[0]
             image = bytes(data[5 + hlen:])
+            self.clipfiles.superseded()
             fut = self.loop.run_in_executor(None, self.clip.apply_image, image)
             fut.add_done_callback(lambda f: f.exception() and log.warning(
                 "couldn't apply shared clipboard image: %r", f.exception()))

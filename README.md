@@ -49,7 +49,15 @@ A small, self-hosted alternative to TeamViewer for your own computers.
 * **Automatic clipboard sync between computers**: copy text or an image on the MacBook and paste it on the Lenovo, or the other way round, with nothing to tap. Changes are shared within about a second (large screenshots take a little longer on slow connections). A **Shared clipboard** card on the device list previews the latest copy, lets you copy it to your phone, send your phone's clipboard or a photo to all computers, or switch sync off.
   * **Text** up to 1 MB and **images** up to 25 MB: screenshots (⌘⇧⌃4, Win+Shift+S), "Copy image" in browsers, Preview, Photos, Paint, Office… Images travel as PNG, so transparency is kept. On Windows they're offered as both PNG and bitmap so every app can paste them.
   * If the clipboard holds both text and a picture (for example cells copied from Excel), the text is synced.
-  * Copied *files* (in Finder or Explorer) aren't synced. Put them in the synced folder instead.
+  * **Files and folders**: copy them in Finder or Explorer (⌘C / Ctrl+C) and paste them on the other computer.
+    * They are sent as soon as you copy, so give bigger files a moment. The Shared clipboard card shows when each computer is *ready to paste*. Until then, pasting there gives the previous contents.
+    * Copies over 200 MB aren't sent by themselves, because most are only meant for the same computer. Tap **Send anyway** on the card if you do want them. For large or frequent transfers the synced folder is better, since it resumes in the middle of a file.
+    * If you copy something else on the receiving computer in the meantime, that is kept.
+    * Tap a file on the card to save it on your phone.
+    * It's always a copy: cutting (Ctrl+X) doesn't remove the original from the other computer. Links aren't copied, and characters Windows doesn't allow in names become `_`.
+    * Received files wait in `~/.homedesk/clipboard` and are removed after a day.
+    * Pausing a computer on the *Synced folder* card also stops it from sending and receiving copied files.
+    * On the Mac, macOS may ask once whether *python* may access Desktop, Documents or Downloads. Without it, files copied there can't be sent.
   * Passwords copied from password managers (1Password, Bitwarden, KeePass…) are never synced: items they mark as concealed are skipped on Windows and macOS.
   * The hub keeps only the most recent text, in memory, and forgets it when you switch sync off. Nothing is written to disk.
   * Linux computers need `xclip` installed.
@@ -161,6 +169,7 @@ launchctl kickstart -k gui/$(id -u)/com.homedesk.agent
 | Grab a whole folder | Open it in *Get from computer* → **⬇ Folder .zip** |
 | Copy from Mac to Windows | Just copy on the Mac and paste on the Lenovo: clipboard sync does it automatically |
 | Get a computer's copied text or screenshot onto my phone | Device list → Shared clipboard → *Copy to this phone* |
+| Copy a file from one computer to the other | Copy it in Finder/Explorer, paste it on the other computer |
 | Have the same files on both computers | Put them in *HomeDesk Sync* in your home folder |
 | Paste a photo from my phone on a computer | Device list → Shared clipboard → *Send a photo…*, then paste on the computer |
 | Hear the computer | Tap the 🔈 speaker button in the toolbar (tap again to mute) |
@@ -194,7 +203,7 @@ python hub/hub.py init && python hub/hub.py run
 python agent/agent.py --hub http://127.0.0.1:8765 --token TOKEN -v
 ```
 
-Run the synced folder's tests (they use temporary folders only):
+Run the tests for the synced folder and for copying files (they use temporary folders and don't touch your clipboard):
 
 ```bash
 python -m unittest discover tests

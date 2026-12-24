@@ -198,3 +198,10 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .sync-row .state.bad { color: var(--bad); }
 .sync-problems { font-size: 13px; color: var(--bad); overflow-wrap: anywhere; }
 #sync-recent { overflow-wrap: anywhere; }
+
+/* copied files on the clipboard card */
+.clip-files { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; max-height: 180px; overflow-y: auto; }
+.clip-files button { appearance: none; border: 0; border-top: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit;
+  text-align: left; padding: 9px 10px; overflow-wrap: anywhere; cursor: pointer; }
+.clip-files button:first-child { border-top: 0; }
+.clip-files button:disabled { color: var(--muted); cursor: default; }

@@ -310,13 +310,51 @@ class Hub:
         dev_id = self.cfg.check_device(token) if scheme == "Bearer" else None
         if not dev_id:
             raise web.HTTPUnauthorized(text="device token required")
-        if not self.file_sync_on(dev_id):
-            raise web.HTTPForbidden(text="file sync is off")
         return dev_id
+
+    async def _relay(self, req: web.Request, source: str, ask: dict, length: int | None = None):
+        """Ask computer `source` for something and stream its upload as our response.
+
+        Returns (response, "ok"), or (None, reason) if nothing was sent yet."""
+        xid = secrets.token_hex(12)
+        tr = self.transfers[xid] = SyncTransfer(source)
+        resp = None
+        try:
+            self.devices[source].peer.send(dict(ask, xid=xid))
+            try:
+                outcome = await asyncio.wait_for(tr.started, 45)
+            except asyncio.TimeoutError:
+                outcome = "timeout"
+            if outcome != "ok":
+                return None, outcome
+            resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            if length is not None:
+                resp.content_length = length         # a short transfer is then an error
+            await resp.prepare(req)
+            while (item := await asyncio.wait_for(tr.chunks.get(), 120)) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                await resp.write(item)
+            await resp.write_eof()
+            return resp, "ok"
+        except (ConnectionError, asyncio.TimeoutError) as e:
+            log.info("Transfer from %s interrupted: %r", self.device_name(source), e)
+            if resp is None:
+                return None, "interrupted"
+            if req.transport:
+                req.transport.close()                # headers are out: break off so it's seen as incomplete
+            return resp, "ok"
+        finally:
+            tr.closed = True
+            while not tr.chunks.empty():             # unblock the sender
+                tr.chunks.get_nowait()
+            del self.transfers[xid]
 
     async def sync_get(self, req: web.Request):
         """A computer fetches a file's current version; we relay it from one that has it."""
         dev = self._agent_auth(req)
+        if not self.file_sync_on(dev):
+            raise web.HTTPForbidden(text="file sync is off")
         path = req.query.get("path", "")
         try:
             rev, offset = int(req.query["rev"]), max(0, int(req.query.get("offset", 0)))
@@ -329,44 +367,17 @@ class Hub:
             d = self.devices.get(source)
             if source == dev or not d or not d.online or not self.file_sync_on(source):
                 continue
-            xid = secrets.token_hex(12)
-            tr = self.transfers[xid] = SyncTransfer(source)
-            resp = None
-            try:
-                d.peer.send({"type": "sync_send", "xid": xid, "path": path, "hash": entry["hash"], "offset": offset})
-                try:
-                    outcome = await asyncio.wait_for(tr.started, 45)
-                except asyncio.TimeoutError:
-                    continue
-                if outcome == "gone":
-                    self.sync_index.drop_holder(path, source)
-                if outcome != "ok":
-                    continue
-                resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
-                resp.content_length = entry["size"] - offset     # a short transfer is then an error
-                await resp.prepare(req)
-                while (item := await asyncio.wait_for(tr.chunks.get(), 120)) is not None:
-                    if isinstance(item, Exception):
-                        raise item
-                    await resp.write(item)
-                await resp.write_eof()
+            resp, outcome = await self._relay(
+                req, source, {"type": "sync_send", "path": path, "hash": entry["hash"], "offset": offset},
+                entry["size"] - offset)
+            if resp is not None:
                 return resp
-            except (ConnectionError, asyncio.TimeoutError) as e:
-                log.info("Transfer of %s interrupted: %r", path, e)
-                if resp is None:
-                    continue
-                if req.transport:
-                    req.transport.close()        # headers are out: break off so it's seen as incomplete
-                return resp
-            finally:
-                tr.closed = True
-                while not tr.chunks.empty():     # unblock the sender
-                    tr.chunks.get_nowait()
-                del self.transfers[xid]
+            if outcome == "gone":
+                self.sync_index.drop_holder(path, source)
         raise web.HTTPServiceUnavailable(text="no computer with this file is online")
 
     async def sync_put(self, req: web.Request):
-        """The computer that has the file streams it here."""
+        """The computer that has the file(s) streams them here."""
         dev = self._agent_auth(req)
         tr = self.transfers.get(req.match_info["xid"])
         if not tr or tr.source != dev or tr.started.done():
@@ -435,12 +446,86 @@ class Hub:
         log.info("Clipboard image from %s (%dx%d, %d KB) shared with %d computer(s)",
                  label, w, hgt, len(data) // 1024, len(targets))
 
+    # Copied files: self.clip holds names and sizes only; the contents are relayed on request.
+    def clip_paused(self, dev_id: str) -> bool:
+        """"Pause" on the phone is about saving data, so it covers copied files too."""
+        return dev_id in self.cfg.data["settings"].get("file_sync_paused", [])
+
+    def _clip_files_message(self, d: Device, m: dict):
+        c, cid = self.clip, str(m.get("id"))
+        same = c.get("kind") == "files" and c["id"] == cid
+        if m["type"] == "clip_files_state":
+            if same and d.id != c["source"]:
+                c["states"][d.id] = {k: m.get(k) for k in ("state", "done", "msg")}
+                if m.get("state") in ("ready", "failed"):
+                    log.info("Copied files on %s: %s %s", self.device_name(d.id), m["state"], m.get("msg") or "")
+        elif m["type"] == "clip_files" and self.clip_sync and not self.clip_paused(d.id):
+            if not (same and c["source"] == d.id):
+                self.clip = {"kind": "files", "hash": "files:" + cid, "id": cid, "source": d.id,
+                             "top": (m.get("top") or [])[:50], "count": int(m.get("count") or 0),
+                             "files": int(m.get("files") or 0), "size": int(m.get("size") or 0),
+                             "error": m.get("error"), "open": not m.get("held") and not m.get("error"),
+                             "states": {}, "from": self.device_name(d.id), "at": time.time()}
+                log.info("%d item(s) copied on %s (%d KB)%s", self.clip["count"], self.clip["from"],
+                         self.clip["size"] // 1024, "" if self.clip["open"] else ", not sent automatically")
+            self.offer_clip_files()
+
+    def offer_clip_files(self, only: str | None = None):
+        """Tell the other computers to fetch the copied files (those that didn't yet)."""
+        c = self.clip
+        if c.get("kind") != "files" or not c["open"] or not self.clip_sync:
+            return 0
+        n = 0
+        for i, d in self.devices.items():
+            if i == c["source"] or not d.online or self.clip_paused(i) or (only and i != only):
+                continue
+            if not only and c["states"].get(i, {}).get("state") in ("offered", "loading", "ready"):
+                continue
+            c["states"][i] = {"state": "offered"}
+            d.peer.send({"type": "clip_files_offer", "id": c["id"], "size": c["size"]})
+            n += 1
+        return n
+
+    async def clip_files_get(self, req: web.Request):
+        """A computer fetches the files that were copied on another one."""
+        dev = self._agent_auth(req)
+        c = self.clip
+        if (c.get("kind") != "files" or c["id"] != req.match_info["id"] or not c["open"]
+                or not self.clip_sync or self.clip_paused(dev) or dev == c["source"]):
+            raise web.HTTPGone(text="something else was copied")
+        source = self.devices.get(c["source"])
+        if source and source.online:
+            resp, outcome = await self._relay(req, c["source"], {
+                "type": "clip_files_send", "id": c["id"], "start": max(0, int(req.query.get("start", 0)))})
+            if resp is not None:
+                return resp
+            if outcome == "gone":
+                raise web.HTTPGone(text="something else was copied")
+        raise web.HTTPServiceUnavailable(text="the other computer can't be reached")
+
+    async def post_clipboard_files(self, req: web.Request):
+        """"Send anyway" on the phone, for copies that were too big to send automatically."""
+        self.require(req, check_origin=True)
+        c = self.clip
+        if c.get("kind") != "files" or c["id"] != (await req.json()).get("id") or c["error"] or not self.clip_sync:
+            return web.json_response({"ok": False, "error": "Something else was copied since."}, status=409)
+        c["open"] = True
+        return web.json_response({"ok": True, "computers": self.offer_clip_files()})
+
     def clip_summary(self) -> dict:
         c = self.clip
         base = {"sync": self.clip_sync, "kind": c.get("kind"), "from": c.get("from"), "at": c.get("at")}
         if c.get("kind") == "image":
             return dict(base, w=c["w"], h=c["h"], size=len(c["image"]), mime=c["mime"],
                         hash=c["hash"][-16:], length=0, preview="", text=None)
+        if c.get("kind") == "files":
+            devs = self.cfg.data["devices"]
+            source = self.devices.get(c["source"])
+            return dict(base, **{k: c[k] for k in ("id", "source", "top", "count", "files", "size", "error")},
+                        held=not c["open"] and not c["error"], source_online=bool(source and source.online),
+                        states=[dict(st, name=self.device_name(i), online=bool(self.devices[i].online))
+                                for i, st in c["states"].items() if i in devs],
+                        length=0, preview="", text=None)
         text = c.get("text", "")
         return dict(base, length=len(text), preview=text[:300], text=text if len(text) <= 20000 else None)
 
@@ -791,6 +876,8 @@ class Hub:
         peer.send({"type": "clip_sync", "on": self.clip_sync})
         d.sync_status = None
         peer.send({"type": "sync_on", "on": self.file_sync_on(dev_id)})
+        if self.clip.get("kind") == "files" and self.clip["states"].get(dev_id, {}).get("state") in ("offered", "loading"):
+            self.offer_clip_files(only=dev_id)     # its connection dropped in the middle: start over
 
         try:
             async for msg in ws:
@@ -857,6 +944,8 @@ class Hub:
         t = m.get("type")
         if isinstance(t, str) and t.startswith("sync_"):
             self._sync_message(d, m)
+        elif t in ("clip_files", "clip_files_state"):
+            self._clip_files_message(d, m)
         elif t == "clip_update":
             self.share_clip(m.get("text"), d.id, self.cfg.data["devices"].get(d.id, {}).get("name", d.id))
         elif t == "to_viewer":
@@ -960,6 +1049,8 @@ def make_app(cfg: Config, trust_proxy: bool = False) -> web.Application:
     app.router.add_get("/api/clipboard/image", hub.get_clipboard_image)
     app.router.add_post("/api/clipboard/image", hub.post_clipboard_image)
     app.router.add_post("/api/settings", hub.post_settings)
+    app.router.add_post("/api/clipboard/files", hub.post_clipboard_files)
+    app.router.add_get("/api/clip/files/{id}", hub.clip_files_get)
     app.router.add_get("/api/sync/file", hub.sync_get)
     app.router.add_put("/api/sync/put/{xid}", hub.sync_put)
     app.router.add_get("/ws/agent", hub.ws_agent)

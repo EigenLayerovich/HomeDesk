@@ -1,5 +1,5 @@
 """
-HomeDesk agent: automatic clipboard sync (text and images).
+HomeDesk agent: automatic clipboard sync (text, images and files).
 
 Watches this computer's clipboard and reports new content to the hub, and
 applies content copied on other computers.
@@ -8,6 +8,8 @@ applies content copied on other computers.
 * Images (screenshots, "Copy image" in a browser, Preview/Photos, Snipping Tool...)
   travel as PNG, up to 25 MB. If the clipboard holds both text and an image (for
   example cells copied from Excel), the text wins.
+* Files and folders copied in Finder/Explorer: this module only finds and sets the
+  list of files; clipfiles.py moves the contents.
 
 Change detection is cheap on each platform:
   Windows : GetClipboardSequenceNumber
@@ -22,12 +24,19 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
+import os
+import struct
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote, urlsplit
+
+from clipfiles import in_cache
 
 log = logging.getLogger("agent.clip")
 IS_MAC = sys.platform == "darwin"
@@ -50,6 +59,17 @@ def image_hash(im) -> str:
     """Fingerprint of the pixels, so re-encoded copies of the same image compare equal."""
     rgba = im.convert("RGBA")
     return "img:" + hashlib.sha256(repr(rgba.size).encode() + rgba.tobytes()).hexdigest()
+
+
+def files_hash(paths: list[str]) -> str:
+    parts = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            parts.append([p, st.st_size, st.st_mtime])
+        except OSError:
+            parts.append([p])
+    return "files:" + hashlib.sha256(json.dumps(parts).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def encode_png(im) -> bytes:
@@ -93,9 +113,16 @@ class _Clipboard:
     def write_image(self, png: bytes, im):
         raise RuntimeError("image clipboard not supported here")
 
+    def read_files(self) -> list[str]:
+        """Paths of files and folders copied in the file manager."""
+        return []
+
+    def write_files(self, paths: list[str]):
+        raise RuntimeError("copying files is not supported here")
+
 
 class _WinClipboard(_Clipboard):
-    CF_DIB = 8
+    CF_DIB, CF_HDROP = 8, 15
 
     def __init__(self):
         import ctypes
@@ -124,10 +151,16 @@ class _WinClipboard(_Clipboard):
         k.GlobalLock.argtypes = [wintypes.HGLOBAL]
         k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        k.GlobalSize.restype = ctypes.c_size_t
+        k.GlobalSize.argtypes = [wintypes.HGLOBAL]
         self.exclude = [u.RegisterClipboardFormatW(n) for n in (
             "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")]
         self.no_cloud = u.RegisterClipboardFormatW("CanUploadToCloudClipboard")
         self.png_fmt = u.RegisterClipboardFormatW("PNG")
+        self.drop_effect = u.RegisterClipboardFormatW("Preferred DropEffect")
+        self.shell32 = ctypes.WinDLL("shell32")
+        self.shell32.DragQueryFileW.restype = wintypes.UINT
+        self.shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
 
     def counter(self):
         return int(self.user32.GetClipboardSequenceNumber())
@@ -143,19 +176,23 @@ class _WinClipboard(_Clipboard):
         u = self.user32
         if any(u.IsClipboardFormatAvailable(f) for f in self.exclude):
             return True
-        if not u.IsClipboardFormatAvailable(self.no_cloud) or not self._open():
-            return False
-        try:  # password managers set CanUploadToCloudClipboard = 0 (a DWORD)
-            h = u.GetClipboardData(self.no_cloud)
+        flag = self._read_format(self.no_cloud)   # password managers set this DWORD to 0
+        return bool(flag) and flag[:4] == b"\0\0\0\0"
+
+    def _read_format(self, fmt: int) -> bytes | None:
+        if not self.user32.IsClipboardFormatAvailable(fmt) or not self._open():
+            return None
+        try:
+            h = self.user32.GetClipboardData(fmt)
             p = self.k32.GlobalLock(h) if h else None
             if not p:
-                return False
+                return None
             try:
-                return self.ctypes.c_uint32.from_address(p).value == 0
+                return self.ctypes.string_at(p, self.k32.GlobalSize(h))
             finally:
                 self.k32.GlobalUnlock(h)
         finally:
-            u.CloseClipboard()
+            self.user32.CloseClipboard()
 
     def write(self, text: str):
         import pyperclip
@@ -167,8 +204,11 @@ class _WinClipboard(_Clipboard):
         if not (u.IsClipboardFormatAvailable(self.png_fmt) or u.IsClipboardFormatAvailable(self.CF_DIB)
                 or u.IsClipboardFormatAvailable(17)):  # CF_DIBV5
             return None
-        im = ImageGrab.grabclipboard()   # PNG format if present, else the DIB
-        return im if hasattr(im, "size") else None   # a list means copied files: not synced
+        png = self._read_format(self.png_fmt)        # a DIB has no transparency, so prefer PNG
+        if png and png[:8] == PNG_SIG:
+            return png
+        im = ImageGrab.grabclipboard()
+        return im if hasattr(im, "size") else None
 
     def write_image(self, png: bytes, im):
         """Put the image on the clipboard as CF_DIB (every app) and PNG (keeps transparency)."""
@@ -179,6 +219,30 @@ class _WinClipboard(_Clipboard):
         base.paste(flat, mask=flat.getchannel("A"))
         base.save(bmp, "BMP")
         dib = bmp.getvalue()[14:]          # a DIB is a .bmp without its 14-byte file header
+        self._replace([(self.png_fmt, png), (self.CF_DIB, dib)])   # best format first
+
+    def read_files(self) -> list[str]:
+        if not self.user32.IsClipboardFormatAvailable(self.CF_HDROP) or not self._open():
+            return []
+        try:
+            h = self.user32.GetClipboardData(self.CF_HDROP)
+            query, paths = self.shell32.DragQueryFileW, []
+            for i in range(query(h, 0xFFFFFFFF, None, 0) if h else 0):
+                buf = self.ctypes.create_unicode_buffer(query(h, i, None, 0) + 1)
+                query(h, i, buf, len(buf))
+                paths.append(buf.value)
+            return paths
+        finally:
+            self.user32.CloseClipboard()
+
+    def write_files(self, paths: list[str]):
+        # DROPFILES header (offset of the list, point, flags; 1 = Unicode) + zero-terminated names.
+        names = "".join(p + "\0" for p in paths) + "\0"
+        drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + names.encode("utf-16-le", "surrogatepass")
+        self._replace([(self.CF_HDROP, drop), (self.drop_effect, struct.pack("<I", 1))])   # 1 = copy, don't move
+
+    def _replace(self, contents: list[tuple[int, bytes]]):
+        """Empty the clipboard and put these formats on it."""
         u, k = self.user32, self.k32
         # The clipboard needs an owner window for SetClipboardData to stick.
         hwnd = u.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
@@ -187,7 +251,7 @@ class _WinClipboard(_Clipboard):
                 raise OSError("clipboard is busy")
             try:
                 u.EmptyClipboard()
-                for fmt, data in ((self.CF_DIB, dib), (self.png_fmt, png)):
+                for fmt, data in contents:
                     h = k.GlobalAlloc(0x0002, len(data))   # GMEM_MOVEABLE
                     p = k.GlobalLock(h)
                     self.ctypes.memmove(p, data, len(data))
@@ -246,6 +310,18 @@ class _MacClipboard(_Clipboard):
         if tiff is not None:                       # older apps only read TIFF
             self.pb.setData_forType_(tiff, A.NSPasteboardTypeTIFF)
 
+    def read_files(self) -> list[str]:
+        from Foundation import NSURL
+        urls = self.pb.readObjectsForClasses_options_(
+            [NSURL], {self.AppKit.NSPasteboardURLReadingFileURLsOnlyKey: True}) or []
+        return [str(u.path()) for u in (u.filePathURL() for u in urls) if u is not None and u.path()]
+
+    def write_files(self, paths: list[str]):
+        from Foundation import NSURL
+        self.pb.clearContents()
+        if not self.pb.writeObjects_([NSURL.fileURLWithPath_(p) for p in paths]):
+            raise OSError("macOS refused the files")
+
 
 class _X11Clipboard(_Clipboard):
     """Linux/X11: XFixes tells us when anything is copied; xclip moves the data."""
@@ -302,6 +378,16 @@ class _X11Clipboard(_Clipboard):
     def write_image(self, png: bytes, im):
         self._xclip("-t", "image/png", "-i", data=png)
 
+    def read_files(self) -> list[str]:
+        if "text/uri-list" not in self._targets():
+            return []
+        uris = self._xclip("-t", "text/uri-list", "-o").decode("utf-8", errors="replace").splitlines()
+        return [unquote(urlsplit(u).path) for u in uris if u.startswith("file:")]
+
+    def write_files(self, paths: list[str]):
+        uris = "".join(Path(p).as_uri() + "\r\n" for p in paths)
+        self._xclip("-t", "text/uri-list", "-i", data=uris.encode())
+
 
 def make_clipboard() -> _Clipboard:
     try:
@@ -316,7 +402,8 @@ def make_clipboard() -> _Clipboard:
 
 
 # --------------------------------------------------------------------------- #
-Announce = Callable[[str, object], None]   # ("text", str) or ("image", (png bytes, header dict))
+# ("text", str), ("image", (png bytes, header dict)) or ("files", list of paths)
+Announce = Callable[[str, object], None]
 
 
 class ClipSync:
@@ -329,6 +416,7 @@ class ClipSync:
         self.last_hash: str | None = None
         self.last_raw: str | None = None  # hash of the encoded image bytes (cheap pre-check)
         self.last_counter = None
+        self.version = 0                  # goes up whenever the clipboard gets different contents
         self.running = False
         self.thread: threading.Thread | None = None
         self.warned = False
@@ -368,7 +456,7 @@ class ClipSync:
                     kind, payload = found
                     if kind == "text":
                         log.info("Clipboard text changed here (%d chars); sharing it", len(payload))
-                    else:
+                    elif kind == "image":
                         hdr = payload[1]
                         log.info("Clipboard image changed here (%dx%d, %d KB); sharing it",
                                  hdr["w"], hdr["h"], len(payload[0]) // 1024)
@@ -379,7 +467,14 @@ class ClipSync:
                     log.warning("clipboard check failed: %r", e)
 
     def _read_current(self, initial: bool = False):
-        """With the lock held: return ("text"|"image", payload) if the clipboard has new content."""
+        """With the lock held: return (kind, payload) if the clipboard has new content."""
+        before, counter = self.last_hash, self.last_counter
+        found = self._look(initial)
+        if self.last_hash != before or (counter != self.last_counter and self.last_hash is None):
+            self.version += 1
+        return found
+
+    def _look(self, initial: bool):
         cb = self._clip()
         counter = cb.counter()
         if not initial and counter is not None and counter == self.last_counter:
@@ -388,7 +483,17 @@ class ClipSync:
         if cb.secret():
             if not initial:
                 log.info("Clipboard holds a concealed item (password manager); not syncing it")
+            self.last_hash = None
             return None
+        files = cb.read_files()       # before text: file managers add the file name as text
+        if files:
+            h = files_hash(files)
+            again, self.last_hash = h == self.last_hash, h
+            if initial or all(in_cache(f) for f in files):
+                return None           # (the second: files we put there ourselves)
+            if again and counter is None:
+                return None           # copying the same files again is a retry; the hub sorts it out
+            return "files", files
         text = cb.read()
         if text:
             h = text_hash(text)
@@ -399,6 +504,7 @@ class ClipSync:
             return None if initial else ("text", text)
         raw = cb.read_image()
         if raw is None:
+            self.last_hash = None     # something we don't sync
             return None
         if isinstance(raw, (bytes, bytearray)):
             raw_hash = hashlib.sha256(raw).hexdigest()
@@ -434,6 +540,7 @@ class ClipSync:
             cb = self._clip()
             cb.write(text)
             self.last_hash = h
+            self.version += 1
             self.last_counter = cb.counter()
         log.info("Clipboard text updated from another computer (%d chars)", len(text))
 
@@ -450,6 +557,26 @@ class ClipSync:
             cb = self._clip()
             cb.write_image(png, im)
             self.last_hash = h
+            self.version += 1
             self.last_raw = hashlib.sha256(png).hexdigest()
             self.last_counter = cb.counter()
         log.info("Clipboard image updated from another computer (%dx%d)", im.size[0], im.size[1])
+
+    def apply_files(self, paths: list[str], version: int) -> bool:
+        """Put received files on this clipboard, unless it changed since `version` (any thread)."""
+        for _ in range(10):
+            with self.lock:
+                cb = self._clip()
+                counter = cb.counter()
+                if self.running and counter is not None and counter != self.last_counter:
+                    pass                  # the watcher hasn't looked at the latest change yet
+                elif self.version != version:
+                    return False
+                else:
+                    cb.write_files(paths)
+                    self.last_hash = files_hash(paths)
+                    self.version += 1
+                    self.last_counter = cb.counter()
+                    return True
+            time.sleep(POLL / 2)
+        return False
