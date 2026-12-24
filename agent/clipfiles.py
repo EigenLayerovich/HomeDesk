@@ -227,13 +227,13 @@ class Receiver:
         return dest
 
 
-def clean_cache(keep: str | None = None, hours: float = CACHE_HOURS):
+def clean_cache():
     """Remove received files that have been lying around for a day."""
     if not CACHE.is_dir():
         return
     for d in CACHE.iterdir():
         try:
-            if d.name != keep and time.time() - d.stat().st_mtime > hours * 3600:
+            if time.time() - d.stat().st_mtime > CACHE_HOURS * 3600:
                 shutil.rmtree(d)
         except OSError as e:
             log.debug("couldn't clean %s: %r", d, e)
@@ -259,6 +259,14 @@ class ClipFiles:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return task
+
+    def start(self):
+        self._spawn(self._tidy())
+
+    async def _tidy(self):
+        while True:
+            await asyncio.to_thread(clean_cache)
+            await asyncio.sleep(3600)
 
     def stop(self):
         for t in list(self.tasks):
@@ -327,7 +335,6 @@ class ClipFiles:
                 return
             marker = self.clip.version              # to notice if the user copies something meanwhile
             state("loading", done=0)
-            await asyncio.to_thread(clean_cache)
             CACHE.mkdir(parents=True, exist_ok=True)
             if not IS_WIN:
                 os.chmod(CACHE, 0o700)

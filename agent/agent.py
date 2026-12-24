@@ -948,6 +948,7 @@ class Agent:
                 log.info("Connected to hub as '%s'", self.name)
                 self.queue = asyncio.Queue()
                 pump = asyncio.create_task(self._pump(ws))
+                self.clipfiles.start()
                 try:
                     async for m in ws:
                         if m.type == aiohttp.WSMsgType.TEXT:

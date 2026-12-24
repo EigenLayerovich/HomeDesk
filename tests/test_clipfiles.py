@@ -296,6 +296,17 @@ class ClipFilesTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.4)
         self.assertEqual(self.hub.clip, {})
 
+    async def test_received_files_are_removed_after_a_day(self):
+        for name, age in (("old", 25), ("recent", 23)):
+            (clipfiles.CACHE / name).mkdir(parents=True)
+            (clipfiles.CACHE / name / "f.txt").write_text("x")
+            t = clipfiles.time.time() - age * 3600
+            os.utime(clipfiles.CACHE / name, (t, t))
+        await self.disconnect(self.b)
+        await self.connect(self.b)
+        await self.until(lambda: not (clipfiles.CACHE / "old").exists())
+        self.assertTrue((clipfiles.CACHE / "recent/f.txt").exists())
+
     async def test_same_name_from_two_folders(self):
         self.a.cb.copy_files(self.file("x/a.txt", "1"), self.file("y/A.txt", "2"))
         await self.until(lambda: self.state(self.b) == "ready")
