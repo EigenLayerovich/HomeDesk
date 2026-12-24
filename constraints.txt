@@ -4,7 +4,7 @@ av==19.1.0
 certifi==2026.10.18
 mss==10.2.0
 numpy==2.5.3
-pillow==13.0.0.post1
+pillow==13.0.0
 pynput==1.8.2
 pyperclip==1.11.0
 soundcard==0.4.6

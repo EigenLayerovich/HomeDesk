@@ -177,8 +177,8 @@ begin
   if Failed then
     WizardForm.FinishedLabel.Caption := 'HomeDesk could not be set up completely. Please run the installer again.'
   else if IsHub then
-    WizardForm.FinishedLabel.Caption := 'HomeDesk is running and starts whenever you sign in. The page that opens next explains how to connect your phone.' +
-      #13#10#13#10 + 'Tip: keep this computer awake (Settings > System > Power > Sleep: Never).'
+    WizardForm.FinishedLabel.Caption := 'HomeDesk is running and starts whenever you sign in. The page that opens next explains how to connect your phone.' + #13#10#13#10 +
+      'Tip: keep this computer awake (Settings > System > Power > Sleep: Never).'
   else
     WizardForm.FinishedLabel.Caption := 'HomeDesk is running and starts whenever you sign in. This computer now appears in HomeDesk on your phone.';
 end;
