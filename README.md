@@ -206,7 +206,7 @@ Run the tests (they use temporary folders and don't touch your clipboard):
 python -m unittest discover tests
 ```
 
-**Releases**: raise `VERSION` in `hub/hub.py` and `agent/agent.py`, then push a tag such as `v1.1.0`. GitHub builds the installer, tries installing, using, updating and removing it on Windows and macOS, and publishes it.
+**Releases**: raise `VERSION` in `hub/hub.py` and `agent/agent.py`, then open *Actions → Release → Run workflow* on GitHub (or push a tag such as `v1.1.0`). GitHub builds the installer, tries installing, using, updating and removing it on Windows and macOS, and publishes it.
 
 **Linux hosts (X11)** work too (sound via PulseAudio/PipeWire): `pip install -r agent/requirements.txt -r agent/requirements-media.txt`, then `python agent/agent.py setup`, then run `python agent/agent.py` at login (for example from a systemd user unit). Wayland sessions aren't supported.
 

@@ -1,4 +1,6 @@
-# Builds the downloads and tries them out on real machines. A tag like v1.1.0 also publishes them.
+# Builds the downloads, tries them out on real machines and publishes them under Releases.
+# Start it with "Run workflow" on GitHub's Actions page, or by pushing a tag like v1.1.0.
+# The version is VERSION in hub/hub.py and agent/agent.py.
 name: Release
 on:
   push:
@@ -9,13 +11,20 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: The tag must match the version in the program
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Find the version, and check that nothing contradicts it
+        id: version
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          grep -qx "VERSION = \"$v\"" hub/hub.py && grep -qx "VERSION = \"$v\"" agent/agent.py
+          v="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' hub/hub.py)"
+          grep -qx "VERSION = \"$v\"" agent/agent.py || { echo "::error::hub.py and agent.py have different versions"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$v" ]]; then echo "::error::The tag doesn't match version $v"; exit 1; fi
+          if gh release view "v$v" >/dev/null 2>&1; then echo "::error::Version $v is already published. Raise VERSION first."; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: |
           mkdir dist
           git archive --prefix=HomeDesk/ -o dist/HomeDesk.tar.gz HEAD agent hub web scripts packaging tests constraints.txt README.md
@@ -114,7 +123,6 @@ jobs:
           test ! -e "$HOME/Library/Application Support/HomeDesk" && test -e ~/.homedesk/hub.json
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: [package, windows]
     runs-on: ubuntu-latest
     permissions:
@@ -125,7 +133,8 @@ jobs:
         with: { path: dist, merge-multiple: true }
       - run: |
           cd dist && sha256sum HomeDesk-Setup.exe HomeDesk.tar.gz install-macos.sh > SHA256SUMS.txt && cat SHA256SUMS.txt && cd ..
-          gh release create "$GITHUB_REF_NAME" dist/HomeDesk-Setup.exe dist/HomeDesk.tar.gz dist/install-macos.sh dist/SHA256SUMS.txt \
-            --title "HomeDesk ${GITHUB_REF_NAME#v}" --notes-file packaging/release-notes.md
+          gh release create "v$VERSION" dist/HomeDesk-Setup.exe dist/HomeDesk.tar.gz dist/install-macos.sh dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "HomeDesk $VERSION" --notes-file packaging/release-notes.md
         env:
+          VERSION: ${{ needs.package.outputs.version }}
           GH_TOKEN: ${{ github.token }}
