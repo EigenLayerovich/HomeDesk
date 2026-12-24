@@ -79,7 +79,8 @@ export UV_PYTHON_INSTALL_DIR="$APP/python" UV_CACHE_DIR="$WORK/cache" UV_NO_CONF
 PY="$VENV/bin/python"
 [[ -x "$PY" ]] || "$UV" venv --quiet --managed-python --python 3.12 "$VENV"
 "$UV" pip install --quiet --python "$PY" -c "$CODE/constraints.txt" -r "$CODE/hub/requirements.txt" -r "$CODE/agent/requirements.txt"
-"$UV" pip install --quiet --python "$PY" -c "$CODE/constraints.txt" --only-binary av -r "$CODE/agent/requirements-media.txt" ||
+MEDIA=(pip install --quiet --python "$PY" --only-binary av -r "$CODE/agent/requirements-media.txt")
+"$UV" "${MEDIA[@]}" -c "$CODE/constraints.txt" 2>/dev/null || "$UV" "${MEDIA[@]}" ||     # older macOS: older versions
   echo "Sound and smooth video could not be installed on this macOS version. Everything else works."
 
 write_plist() { # label, args...
