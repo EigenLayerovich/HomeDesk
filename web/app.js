@@ -26,7 +26,7 @@ const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 22 22"><path d="M3 1.5v16.2
 const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
 const LOCAL_MAC = /Mac|iPhone|iPad/.test(navigator.platform) || /Mac OS/.test(navigator.userAgent);
 
-const prefs = Object.assign({ mode: 'trackpad', speed: 1.0, swap: false, quality: 'balanced' },
+const prefs = Object.assign({ mode: 'trackpad', speed: 1.0, swap: false, quality: 'balanced', video: true },
   JSON.parse(localStorage.getItem('hd_prefs') || '{}'));
 const savePrefs = () => localStorage.setItem('hd_prefs', JSON.stringify(prefs));
 
@@ -103,6 +103,8 @@ class Session {
     this.failures = 0;
     this.gotFrame = false;
     this.chain = Promise.resolve();
+    this.vpending = new Map();               // video frames being decoded: seq -> size
+    this.vframes = 0;
     this.held = new Set();
 
     const pane = document.createElement('div');
@@ -138,7 +140,8 @@ class Session {
     this.gotFrame = false;
     ws.onopen = () => {
       this.failures = 0;
-      this.send({ t: 'cfg', preset: prefs.quality });
+      this.resetVideo();
+      this.send(viewConfig());
       if (this.mon) this.send({ t: 'mon', i: this.mon });
       if (this.paused) this.send({ t: 'pause' });
       if (this.audioWanted) this.send(AudioOut.request(true));
@@ -149,6 +152,7 @@ class Session {
       else {
         const kind = new Uint8Array(e.data, 0, 1)[0];
         if (kind === 1) this.onFrame(e.data);
+        else if (kind === 8) this.onVideo(e.data);
         else if (kind === 5) AudioOut.feed(this, e.data);
       }
     };
@@ -247,6 +251,7 @@ class Session {
       off += len;
     }
     const images = await Promise.all(rects.map(r => decodeImage(r.blob)));
+    await this.videoDrained();                // a patch belongs on top of the video frames before it
     if (W !== this.W || H !== this.H) {
       this.canvas.width = W; this.canvas.height = H;
       this.W = W; this.H = H;
@@ -257,12 +262,102 @@ class Session {
       if (img.close) img.close();
     });
     if (ws === this.ws) this.send({ t: 'ack' });
+    this.pictureArrived();
+  }
+  pictureArrived() {
     if (!this.gotFrame) {
       this.gotFrame = true;
       this.status = 'online';
       this.setOverlay(null);
       App.renderTabs();
     }
+  }
+
+  // ---- H.264 video (while something is moving) ----
+  // Packet: [8][key u8][width u16][height u16][seq u32][H.264, Annex B]. Width and height are those
+  // of the canvas; the video itself may be smaller. Every packet is confirmed once, in order.
+  onVideo(buf) {
+    const ws = this.ws;
+    this.chain = this.chain.then(() => this.feedVideo(buf, ws)).catch((e) => console.warn('video', e));
+  }
+  feedVideo(buf, ws) {
+    if (ws !== this.ws) return;
+    const dv = new DataView(buf);
+    const key = dv.getUint8(1) === 1, W = dv.getUint16(2), H = dv.getUint16(4), seq = dv.getUint32(6);
+    const data = new Uint8Array(buf, 10);
+    if (key) {
+      const codec = h264Codec(data);
+      if (!this.vdec || this.vdec.state !== 'configured' || this.vcodec !== codec) this.openVideo(codec);
+    }
+    if (!this.vdec || this.vdec.state !== 'configured') {      // can't start in the middle of a stream
+      this.send({ t: 'ack', seq });
+      this.askKeyframe();
+      return;
+    }
+    this.vpending.set(seq, { W, H });
+    try {
+      this.vdec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data }));
+    } catch (e) { this.videoFailed(e); }
+  }
+  openVideo(codec) {
+    this.resetVideo();
+    const dec = new VideoDecoder({
+      output: (frame) => { if (dec === this.vdec) this.showVideo(frame); else frame.close(); },
+      error: (e) => { if (dec === this.vdec) this.videoFailed(e); },
+    });
+    this.vdec = dec;
+    this.vcodec = codec;
+    dec.configure({ codec, optimizeForLatency: true });
+  }
+  showVideo(frame) {
+    const seq = frame.timestamp, info = this.vpending.get(seq);
+    if (info) {                                               // else: it came too late, a patch covers it
+      if (info.W !== this.W || info.H !== this.H) {
+        this.canvas.width = this.W = info.W;
+        this.canvas.height = this.H = info.H;
+        this.layout();
+      }
+      this.ctx.drawImage(frame, 0, 0, this.W, this.H);
+      this.vframes++;
+      this.confirmVideo(seq);
+      this.pictureArrived();
+    }
+    frame.close();
+  }
+  confirmVideo(seq) {
+    this.vpending.delete(seq);
+    this.send({ t: 'ack', seq });
+    if (!this.vpending.size && this.vdrain) { this.vdrain(); this.vdrain = null; }
+  }
+  videoDrained() {
+    if (!this.vpending.size) return undefined;
+    return new Promise((resolve) => {
+      this.vdrain = resolve;
+      setTimeout(() => {
+        [...this.vpending.keys()].forEach(s => this.confirmVideo(s));
+        resolve();
+      }, 400);
+    });
+  }
+  askKeyframe() {
+    if (Date.now() - (this.vasked || 0) < 1000) return;
+    this.vasked = Date.now();
+    this.send({ t: 'keyframe' });
+  }
+  videoFailed(e) {
+    console.warn('video decoder', e);
+    const waiting = [...this.vpending.keys()];
+    this.resetVideo();
+    waiting.forEach(seq => this.send({ t: 'ack', seq }));
+    this.vfailures = (this.vfailures || 0) + 1;
+    if (this.vfailures > 5) this.send({ t: 'cfg', video: false });   // this phone can't play it: pictures only
+    else this.askKeyframe();
+  }
+  resetVideo() {
+    if (this.vdec && this.vdec.state !== 'closed') { try { this.vdec.close(); } catch (_) { /* ignore */ } }
+    this.vdec = null;
+    this.vpending = new Map();
+    if (this.vdrain) { this.vdrain(); this.vdrain = null; }
   }
 
   // ---- view transform ----
@@ -361,13 +456,34 @@ class Session {
   }
 
   pause() { if (!this.paused) { this.paused = true; this.send({ t: 'pause' }); } }
-  resume() { if (this.paused) { this.paused = false; this.send({ t: 'resume' }); } }
+  resume() { if (this.paused) { this.paused = false; this.resetVideo(); this.send({ t: 'resume' }); } }
   close() {
     this.closed = true;
     this.send({ t: 'release' });
+    this.resetVideo();
     if (this.ws) this.ws.close();
     this.pane.remove();
   }
+}
+
+// Can this browser play the video stream? (Needs HTTPS or localhost.) Known a moment after start.
+let videoSupported = false;
+const viewConfig = () => ({ t: 'cfg', preset: prefs.quality, video: videoSupported && prefs.video });
+(async () => {
+  if (!window.VideoDecoder) return;
+  try {
+    videoSupported = (await VideoDecoder.isConfigSupported({ codec: 'avc1.42C028', optimizeForLatency: true })).supported;
+  } catch (_) { return; }
+  if (videoSupported) App.sessions.forEach(s => s.send(viewConfig()));
+})();
+// Codec name with profile and level, from the stream's own header (NAL unit type 7).
+function h264Codec(d) {
+  for (let i = 0; i + 7 < d.length && i < 200; i++) {
+    if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1 && (d[i + 3] & 31) === 7) {
+      return 'avc1.' + [d[i + 4], d[i + 5], d[i + 6]].map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    }
+  }
+  return 'avc1.42C028';
 }
 
 function decodeImage(blob) {
@@ -747,6 +863,9 @@ function renderSettings() {
   $('#speed').value = prefs.speed;
   $('#speed-val').textContent = `(${prefs.speed.toFixed(1)}×)`;
   $('#swap-cmd').checked = prefs.swap;
+  $('#smooth-video').checked = prefs.video && videoSupported;
+  $('#smooth-video').disabled = !videoSupported;
+  $('#video-hint').hidden = videoSupported;
 }
 function setupChrome() {
   document.querySelectorAll('[data-act]').forEach(b => {
@@ -763,7 +882,7 @@ function setupChrome() {
     const v = e.target.dataset.v; if (!v) return;
     prefs.quality = v; savePrefs();
     for (const s of App.sessions.values()) {
-      s.send({ t: 'cfg', preset: v });
+      s.send(viewConfig());
       if (s.audioWanted) s.send(AudioOut.request(true));
     }
     renderSettings();
@@ -786,6 +905,10 @@ function setupChrome() {
     if (s.micWanted) s.send(MicIn.request(s, true));
   });
   $('#speed').addEventListener('input', (e) => { prefs.speed = +e.target.value; savePrefs(); renderSettings(); });
+  $('#smooth-video').addEventListener('change', (e) => {
+    prefs.video = e.target.checked; savePrefs();
+    App.sessions.forEach(s => s.send(viewConfig()));
+  });
   $('#swap-cmd').addEventListener('change', (e) => { prefs.swap = e.target.checked; savePrefs(); });
 
   const clipSend = (fn) => () => { const s = App.activeSession(); if (s) fn(s, $('#clip-text').value); };

@@ -254,6 +254,7 @@ class SyncTest(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(len(b.files()), 21)
 
+    @unittest.skipIf(sys.platform == "win32", "Windows doesn't let the folder be moved while it is in use")
     async def test_removed_folder_is_refilled_not_deleted_everywhere(self):
         a, b = await self.computer("Mac"), await self.computer("Lenovo")
         for i in range(5):
@@ -299,7 +300,6 @@ class SyncTest(unittest.IsolatedAsyncioTestCase):
         for c in (a, b):
             await c.disconnect()
         await self.runner.cleanup()
-        self.hub.sync_index.close()
         for f in self.dir.glob("hub-sync.db*"):
             f.unlink()
         a.write("only on mac.txt", "m")
@@ -379,6 +379,9 @@ class SyncTest(unittest.IsolatedAsyncioTestCase):
         (a.root / "Readme.txt").rename(a.root / "README.txt")
         await self.settle()
         self.assertEqual(b.files(), {"README.txt": b"hello"})
+        (self.dir / "CaSe").touch()
+        if (self.dir / "case").exists():       # Windows, macOS: there is only one such file, so this can't happen
+            return
         b.write("readme.txt", "another file, same name to Windows and macOS")
         await self.settle()
         names = [n for n in a.files() if n != "README.txt"]

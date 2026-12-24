@@ -28,6 +28,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from pathlib import Path
@@ -61,8 +62,9 @@ import audio  # noqa: E402
 import clipfiles  # noqa: E402
 import clipsync  # noqa: E402
 import filesync  # noqa: E402
+import video  # noqa: E402
 
-B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC, B_CLIP_IMG = 1, 2, 3, 4, 5, 6, 7
+B_FRAME, B_THUMB, B_FILE, B_DOWN, B_AUDIO, B_MIC, B_CLIP_IMG, B_VIDEO = 1, 2, 3, 4, 5, 6, 7, 8
 DOWN_CHUNK = 256 * 1024   # file download chunk size
 DOWN_WINDOW = 16          # chunks in flight before waiting for the hub (4 MiB)
 MAX_INFLIGHT = 2          # frames sent but not yet drawn by the viewer
@@ -120,17 +122,25 @@ class Screen:
                 return m
         return self.monitors[0]
 
-    def grab(self, i: int, max_w: int, max_h: int) -> np.ndarray:
+    def grab_raw(self, i: int) -> np.ndarray:
+        """The screen as it is: BGRA pixels, shape (height, width, 4)."""
         m = self.monitor(i)
         shot = self._sct().grab({k: m[k] for k in ("left", "top", "width", "height")})
-        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
         w, h = shot.size
-        # Downscale by a whole factor (box filter): several times faster than
-        # arbitrary resampling and crisp for text. Retina 2880px -> 1440px etc.
-        k = max(1, math.ceil(max(w / max_w, h / max_h) - 0.02))
-        if k > 1:
-            img = img.reduce(k)
-        return np.asarray(img)
+        return np.frombuffer(shot.bgra, np.uint8).reshape(h, w, 4)
+
+    @staticmethod
+    def reduction(w: int, h: int, max_w: int, max_h: int) -> int:
+        """Downscale by a whole factor (box filter): several times faster than
+        arbitrary resampling and crisp for text. Retina 2880px -> 1440px etc."""
+        return max(1, math.ceil(max(w / max_w, h / max_h) - 0.02))
+
+    def grab(self, i: int, max_w: int, max_h: int) -> np.ndarray:
+        raw = self.grab_raw(i)
+        h, w = raw.shape[:2]
+        img = Image.frombuffer("RGB", (w, h), raw, "raw", "BGRX", 0, 1)
+        k = self.reduction(w, h, max_w, max_h)
+        return np.asarray(img.reduce(k) if k > 1 else img)
 
 
 def changed_rects(prev: np.ndarray, cur: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -581,7 +591,18 @@ class Viewer:
         self.agent, self.vid = agent, vid
         self.mon = agent.screen.primary()
         self.max_w, self.max_h, self.quality, self.fps = PRESETS["balanced"]
-        self.inflight = 0
+        self.inflight: deque = deque()     # (sequence number or None, time sent), oldest first
+        self.preset = "balanced"
+        self.wants_video = False            # the browser can play H.264 and it's switched on
+        self.video_on = False
+        self.video_key = True               # the next video frame must stand on its own
+        self.video_scale = 1.0
+        self.motion = video.Motion()
+        self.rate: video.RateControl | None = None
+        self.encoder: video.VideoEncoder | None = None
+        self.encode_ms = 0.0
+        self.seq = 0
+        self.crisp = False
         self.paused = False
         self.prev: np.ndarray | None = None
         self.force_full = True
@@ -597,21 +618,24 @@ class Viewer:
     def send(self, msg: dict):
         self.agent.send_json({"type": "to_viewer", "vid": self.vid, "msg": msg})
 
+    # -- sharp patches: for a desktop where little moves --------------------- #
     def capture(self) -> bytes | None:
         """Thread: capture. Returns a frame packet or None if nothing changed."""
         scr = self.agent.screen
-        if scr.refresh_monitors():
-            self.agent.loop.call_soon_threadsafe(self.agent.monitors_changed)
+        self._check_monitors()
         arr = scr.grab(self.mon, self.max_w, self.max_h)
         h, w = arr.shape[:2]
         now = time.time()
         quality = self.quality
         if self.force_full or self.prev is None or self.prev.shape != arr.shape:
             rects = [(0, 0, w, h)]
+            if self.crisp:                          # the video has stopped: a sharp picture right away
+                quality, self.crisp, self.refined = max(quality, 88), False, True
             self.force_full = False
         else:
             rects = changed_rects(self.prev, arr)
             if not rects:
+                self.motion.should_start(0)
                 if not self.refined and now - self.last_change > REFINE_AFTER:
                     # Screen went still: replace the compressed patches with a crisp copy.
                     self.refined = True
@@ -622,6 +646,9 @@ class Viewer:
             else:
                 self.last_change = now
                 self.refined = False
+                if self.wants_video and self.motion.should_start(sum(r[2] * r[3] for r in rects) / (w * h)):
+                    self.start_video()
+                    return None
         self.prev = arr
         parts = [struct.pack(">BIHHH", B_FRAME, self.vid, w, h, len(rects))]
         for x, y, rw, rh in rects:
@@ -630,35 +657,127 @@ class Viewer:
             parts.append(data)
         return b"".join(parts)
 
+    def _check_monitors(self):
+        if self.agent.screen.refresh_monitors():
+            self.agent.loop.call_soon_threadsafe(self.agent.monitors_changed)
+
+    # -- video: while something is moving ------------------------------------- #
+    def start_video(self):
+        self.rate = self.rate or video.RateControl(video.VIDEO[self.preset][3])
+        self.video_on, self.video_key, self.encode_ms = True, True, 0.0
+
+    def stop_video(self):
+        """Back to patches, beginning with a crisp picture of the whole screen."""
+        self.video_on, self.encoder, self.motion = False, None, video.Motion()
+        self.force_full = self.crisp = True
+
+    def capture_video(self) -> np.ndarray | None:
+        """Thread: capture."""
+        self._check_monitors()
+        raw = self.agent.screen.grab_raw(self.mon)
+        if self.motion.should_stop(raw):
+            return None
+        self.last_change = time.time()
+        return raw
+
+    def encode_video(self, raw: np.ndarray) -> bytes:
+        """Thread: encode."""
+        t0 = time.perf_counter()
+        h, w = raw.shape[:2]
+        max_w, max_h, fps, _ = video.VIDEO[self.preset]
+        enc = self.encoder
+        if enc is None or enc.source != (w, h):
+            enc = self.encoder = video.VideoEncoder(
+                w, h, int(max_w * self.video_scale), int(max_h * self.video_scale), fps, self.rate.bitrate)
+            self.video_key = True
+        enc.set_bitrate(self.rate.bitrate)
+        key, self.video_key = self.video_key, False
+        data = enc.encode(raw, key)
+        self.encode_ms += 0.1 * ((time.perf_counter() - t0) * 1000 - self.encode_ms)
+        if self.encode_ms > 800 / fps and enc.n > 20 and self.video_scale > 0.5:
+            self.video_scale *= 0.75               # this computer can't keep up: smaller picture, smooth motion
+            self.encoder, self.encode_ms = None, 0.0
+            log.info("Video is too much for this computer at full size; using %d%%", self.video_scale * 100)
+        k = self.agent.screen.reduction(w, h, self.max_w, self.max_h)
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        return struct.pack(">BIBHHI", B_VIDEO, self.vid, int(key), -(-w // k), -(-h // k), self.seq) + data
+
+    async def _send_video(self, raw: np.ndarray):
+        try:
+            packet = await asyncio.get_running_loop().run_in_executor(self.agent.encode_pool, self.encode_video, raw)
+        except Exception as e:  # noqa: BLE001
+            log.warning("video encoding failed, using pictures only: %r", e)
+            self.wants_video = False
+            self.stop_video()
+            return
+        self._sent(packet, self.seq)
+
+    # -- both ------------------------------------------------------------------ #
+    def _sent(self, packet: bytes, seq: int | None):
+        self.inflight.append((seq, time.monotonic()))
+        self.agent.send_bytes(packet)
+
+    def acked(self, seq: int | None):
+        """The phone has shown a frame. Patches have no number; they are confirmed in order."""
+        if seq is None:
+            for item in self.inflight:
+                if item[0] is None:
+                    self.inflight.remove(item)
+                    return
+            return
+        while self.inflight and any(s == seq for s, _ in self.inflight):
+            s, t = self.inflight.popleft()
+            if s == seq and self.rate:
+                self.rate.acked(time.monotonic() - t)
+
+    def may_send(self) -> bool:
+        if not self.inflight:
+            return True
+        oldest = time.monotonic() - self.inflight[0][1]
+        if oldest > 5:                              # lost confirmations: start afresh
+            self.inflight.clear()
+            self.force_full = self.video_key = True
+            return True
+        return self.rate.may_send(len(self.inflight), oldest) if self.video_on else len(self.inflight) < MAX_INFLIGHT
+
     async def run(self):
         loop = asyncio.get_running_loop()
-        next_t = 0.0
+        next_t, encoding = 0.0, None
         try:
             while True:
                 now = time.monotonic()
                 if next_t > now:
                     await asyncio.sleep(next_t - now)
                 active = time.time() - max(self.last_change, self.last_input) < 2
-                next_t = time.monotonic() + 1.0 / (self.fps if active else IDLE_FPS)
+                fps = video.VIDEO[self.preset][2] if self.video_on else self.fps if active else IDLE_FPS
+                # Steady rhythm for video; after a delay, don't try to catch up.
+                next_t = max(next_t + 1.0 / fps, time.monotonic()) if self.video_on else time.monotonic() + 1.0 / fps
                 if self.paused:
                     next_t = time.monotonic() + 0.25
                     continue
                 self.update_cursor()
-                if self.inflight >= MAX_INFLIGHT:
-                    if time.time() - self.last_sent > 5:
-                        self.inflight = 0  # lost acks; resynchronise
-                        self.force_full = True
+                if not self.may_send():
+                    if self.video_on:
+                        next_t = time.monotonic() + 0.005
                     continue
                 try:
+                    if self.video_on:
+                        raw = await loop.run_in_executor(self.agent.screen.pool, self.capture_video)
+                        if encoding:
+                            await encoding           # one frame is encoded while the next is captured
+                            encoding = None
+                        if raw is None:
+                            self.stop_video()
+                        elif self.video_on:
+                            encoding = asyncio.create_task(self._send_video(raw))
+                        continue
                     packet = await loop.run_in_executor(self.agent.screen.pool, self.capture)
                 except Exception as e:  # noqa: BLE001
                     log.warning("capture failed: %r", e)
                     await asyncio.sleep(1)
                     continue
                 if packet:
-                    self.inflight += 1
-                    self.last_sent = time.time()
-                    self.agent.send_bytes(packet)
+                    self._sent(packet, None)
         except asyncio.CancelledError:
             pass
 
@@ -675,7 +794,7 @@ class Viewer:
         t = m.get("t")
         inp = self.agent.input
         if t == "ack":
-            self.inflight = max(0, self.inflight - 1)
+            self.acked(m.get("seq"))
             return
         if t in ("move", "down", "up", "click", "scroll", "key", "combo", "type"):
             self.last_input = time.time()
@@ -702,6 +821,14 @@ class Viewer:
             preset = PRESETS.get(m.get("preset", ""), None)
             if preset:
                 self.max_w, self.max_h, self.quality, self.fps = preset
+                if m["preset"] != self.preset:
+                    self.preset, self.rate, self.encoder, self.video_scale = m["preset"], None, None, 1.0
+                    if self.video_on:
+                        self.start_video()
+            if "video" in m:
+                self.wants_video = bool(m["video"]) and self.agent.can_video
+                if self.video_on and not self.wants_video:
+                    self.stop_video()
             self.max_w = int(min(max(m.get("max_w", self.max_w), 320), 3840))
             self.max_h = int(min(max(m.get("max_h", self.max_h), 240), 2400))
             self.quality = int(min(max(m.get("q", self.quality), 20), 95))
@@ -715,12 +842,14 @@ class Viewer:
             self.send({"t": "state", "mon": self.mon})
         elif t == "refresh":
             self.force_full = True
+        elif t == "keyframe":
+            self.video_key = True
         elif t == "pause":
             self.paused = True
         elif t == "resume":
             self.paused = False
-            self.force_full = True
-            self.inflight = 0
+            self.force_full = self.video_key = True
+            self.inflight.clear()
         elif t == "release":
             if inp:
                 inp.submit(inp.release_all)
@@ -833,6 +962,8 @@ class Agent:
         self.token = token
         self.ssl = make_ssl_context()
         self.screen = Screen()
+        self.encode_pool = ThreadPoolExecutor(1, thread_name_prefix="encode")
+        self.can_video = video.available()
         self.input: Input | None = None
         self.viewers: dict[int, Viewer] = {}
         self.ws: aiohttp.ClientWebSocketResponse | None = None

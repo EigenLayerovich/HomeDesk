@@ -52,6 +52,7 @@ B_DOWN = 4    # agent -> hub           : file download chunk
 B_AUDIO = 5   # agent -> hub -> viewer : audio packet (Opus or PCM)
 B_MIC = 6     # viewer -> hub -> agent : microphone packet (Opus or PCM)
 B_CLIP_IMG = 7  # agent <-> hub        : clipboard image: [7][u32 header len][header json][image]
+B_VIDEO = 8   # agent -> hub -> viewer : H.264 video frame
 MAX_CLIP_IMAGE = 25 * 1024 * 1024
 
 
@@ -551,6 +552,7 @@ class Hub:
         task = asyncio.create_task(loop())
         yield
         task.cancel()
+        self.sync_index.close()
 
     # -- request helpers --------------------------------------------------- #
     def client_ip(self, req: web.Request) -> str:
@@ -911,7 +913,7 @@ class Hub:
         if len(data) < 5:
             return
         kind, vid = struct.unpack_from(">BI", data)
-        if kind == B_FRAME:
+        if kind in (B_FRAME, B_VIDEO):
             v = d.viewers.get(vid)
             if v:
                 v.send(data[:1] + data[5:])
