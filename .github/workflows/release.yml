@@ -100,6 +100,10 @@ jobs:
       - name: How fast are screen capture and video here?
         continue-on-error: true
         run: '"$HOME/Library/Application Support/HomeDesk/venv/bin/python" tests/speed.py'
+      - name: Video in Safari
+        run: |
+          sudo safaridriver --enable
+          "$HOME/Library/Application Support/HomeDesk/venv/bin/python" tests/safari.py
       - name: Tests, including the real clipboard
         env: { HOMEDESK_TEST_CLIPBOARD: "1" }
         run: '"$HOME/Library/Application Support/HomeDesk/venv/bin/python" -W ignore -m unittest discover -v tests'

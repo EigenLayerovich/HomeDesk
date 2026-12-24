@@ -19,6 +19,10 @@ param(
   [switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
+if ($PSVersionTable.PSEdition -ne "Core") {
+  # Started from PowerShell 7, Windows PowerShell inherits a module path that hides its own commands.
+  $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
+}
 $ProgressPreference = "SilentlyContinue"
 $Src = Split-Path -Parent $PSScriptRoot
 $App = Join-Path $env:ProgramFiles "HomeDesk"
