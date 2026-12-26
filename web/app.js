@@ -104,7 +104,7 @@ class Session {
     this.gotFrame = false;
     this.chain = Promise.resolve();
     this.vpending = new Map();               // video frames being decoded: seq -> size
-    this.vframes = 0;
+    this.vframes = this.vgood = 0;
     this.held = new Set();
 
     const pane = document.createElement('div');
@@ -295,6 +295,7 @@ class Session {
       return;
     }
     this.vpending.set(seq, { W, H });
+    this.watchVideo();
     try {
       this.vdec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data }));
     } catch (e) { this.videoFailed(e); }
@@ -319,10 +320,23 @@ class Session {
       }
       this.ctx.drawImage(frame, 0, 0, this.W, this.H);
       this.vframes++;
+      this.vshown = performance.now();
+      if (++this.vgood > 60) this.vfailures = 0;
       this.confirmVideo(seq);
       this.pictureArrived();
     }
     frame.close();
+  }
+  // Some decoders neither deliver a picture nor report an error. Don't let the screen freeze on them.
+  watchVideo() {
+    if (this.vtimer) return;
+    const since = performance.now(), dec = this.vdec;
+    this.vtimer = setTimeout(() => {
+      this.vtimer = null;
+      if (dec !== this.vdec || !this.vpending.size) return;
+      if ((this.vshown || 0) < since) this.videoFailed(new Error('no picture for 2 seconds'));
+      else this.watchVideo();
+    }, 2000);
   }
   confirmVideo(seq) {
     this.vpending.delete(seq);
@@ -350,12 +364,15 @@ class Session {
     this.resetVideo();
     waiting.forEach(seq => this.send({ t: 'ack', seq }));
     this.vfailures = (this.vfailures || 0) + 1;
-    if (this.vfailures > 5) this.send({ t: 'cfg', video: false });   // this phone can't play it: pictures only
-    else this.askKeyframe();
+    this.vgood = 0;
+    if (this.vfailures >= 3) this.send({ t: 'cfg', video: false });  // this phone can't play it: pictures only
+    else { this.vasked = 0; this.askKeyframe(); }
   }
   resetVideo() {
     if (this.vdec && this.vdec.state !== 'closed') { try { this.vdec.close(); } catch (_) { /* ignore */ } }
     this.vdec = null;
+    clearTimeout(this.vtimer);
+    this.vtimer = null;
     this.vpending = new Map();
     if (this.vdrain) { this.vdrain(); this.vdrain = null; }
   }
