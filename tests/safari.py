@@ -73,7 +73,7 @@ async def main(port=8765):
                     await js(PLAY, film(*size), *size, options)
                     for _ in range(20):
                         await asyncio.sleep(1)
-                        results[name] = await js("return window.R")
+                        results[name] = await js("return window.R || { step: 'the page was reloaded' }")
                         if results[name]["step"] == "done":
                             break
                 except asyncio.TimeoutError:
@@ -90,4 +90,5 @@ async def main(port=8765):
     print("SAFARI PLAYS THE VIDEO")
 
 
-asyncio.run(main(*sys.argv[1:]))
+if __name__ == "__main__":
+    asyncio.run(main(*sys.argv[1:]))

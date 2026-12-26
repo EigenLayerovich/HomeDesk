@@ -20,5 +20,7 @@ jobs:
           python hub/hub.py init && (python hub/hub.py run --port 8765 > hub.log 2>&1 &)
           sleep 3
           sudo safaridriver --enable
-          python tests/safari.py
+          python tests/safari_draw.py
+          log show --last 3m --style compact --predicate 'process CONTAINS "WebKit" AND messageType >= error' 2>/dev/null | cut -c1-220 | tail -25 || true
+          ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head -5
         env: { HOMEDESK_PASSWORD: smoke-test-password }
