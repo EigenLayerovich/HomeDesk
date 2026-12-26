@@ -35,7 +35,7 @@ from aiohttp import WSMsgType, web
 
 from syncindex import SyncIndex
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 log = logging.getLogger("hub")
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"

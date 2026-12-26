@@ -20,11 +20,13 @@ ABOUT = """return { agent: navigator.userAgent.split(' ').slice(-2).join(' '), s
   VideoDecoder: typeof VideoDecoder, AudioDecoder: typeof AudioDecoder, AudioEncoder: typeof AudioEncoder,
   AudioWorklet: typeof AudioWorkletNode, ClipboardItem: typeof ClipboardItem };"""
 
+# GitHub's virtual Macs have no working graphics memory, so not even ordinary pictures can be drawn on a
+# normal canvas there. willReadFrequently keeps this one in ordinary memory, which works everywhere.
 # Starts in the background and leaves its progress in window.R, so a hang shows how far it got.
 PLAY = """
 const [packets, w, h, options] = arguments; const r = window.R = { step: 'start', fed: 0, shown: 0, mostHeldBack: 0 };
 (async () => {
-  const c = document.createElement('canvas'); c.width = 640; c.height = 360; const g = c.getContext('2d'); const delays = [], sent = {};
+  const c = document.createElement('canvas'); c.width = 640; c.height = 360; const g = c.getContext('2d', { willReadFrequently: true }); const delays = [], sent = {};
   const dec = new VideoDecoder({ error: e => { r.error = String(e); }, output: f => { r.shown++; delays.push(performance.now() - sent[f.timestamp]);
     if (options.draw) g.drawImage(f, 0, 0, 640, 360); f.close(); } });
   const bytes = packets.map(p => Uint8Array.from(atob(p), x => x.charCodeAt(0)));

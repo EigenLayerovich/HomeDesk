@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 import zipfile
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 log = logging.getLogger("agent")
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")

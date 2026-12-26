@@ -321,7 +321,7 @@ class Session {
       this.ctx.drawImage(frame, 0, 0, this.W, this.H);
       this.vframes++;
       this.vshown = performance.now();
-      if (++this.vgood > 60) this.vfailures = 0;
+      if (++this.vgood > 1800) this.vfailures = 0;           // a minute without trouble
       this.confirmVideo(seq);
       this.pictureArrived();
     }
