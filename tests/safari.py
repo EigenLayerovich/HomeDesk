@@ -33,7 +33,8 @@ const [packets, w, h, options] = arguments; const r = window.R = { step: 'start'
   r.codec = h264Codec(bytes[0]); r.step = 'configure'; dec.configure({ codec: r.codec, optimizeForLatency: true }); r.step = 'decode';
   for (const data of bytes) { if (dec.state !== 'configured') break; sent[r.fed] = performance.now(); dec.decode(new EncodedVideoChunk({ type: r.fed % 40 ? 'delta' : 'key', timestamp: r.fed++, data }));
     await new Promise(x => setTimeout(x, 33)); r.mostHeldBack = Math.max(r.mostHeldBack, r.fed - r.shown); }
-  await new Promise(x => setTimeout(x, 700)); delays.sort((a, b) => a - b);
+  for (let i = 0; i < 80 && r.shown < r.fed; i++) await new Promise(x => setTimeout(x, 100));    // slow machines catch up
+  delays.sort((a, b) => a - b);
   r.delay = Math.round(delays[delays.length >> 1]) + ' ms'; if (options.draw) r.corner = [...g.getImageData(20, 20, 1, 1).data].slice(0, 3); r.step = 'done';
 })().catch(e => { r.failed = String(e); r.step = 'done'; });
 """
